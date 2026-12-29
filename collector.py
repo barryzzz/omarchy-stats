@@ -29,6 +29,7 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -66,6 +67,20 @@ PSEUDO_FS_TYPES = {
     "sysfs",
     "tmpfs",
     "tracefs",
+    "nfs",
+    "nfs4",
+    "cifs",
+    "smb3",
+    "smbfs",
+    "9p",
+    "afs",
+    "ceph",
+    "glusterfs",
+    "lustre",
+    "davfs",
+    "ncpfs",
+    "ocfs2",
+    "gfs2",
 }
 
 
@@ -482,7 +497,7 @@ def read_disk_mounts() -> List[Dict[str, Any]]:
                 src, mnt, fstype = parts[0], parts[1], parts[2]
                 # Decode octal escapes like \040 for spaces
                 mnt = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), mnt)
-                if fstype in PSEUDO_FS_TYPES or fstype.startswith("fuse.appimage"):
+                if fstype in PSEUDO_FS_TYPES or fstype.startswith("fuse."):
                     continue
                 if mnt.startswith(("/proc", "/sys", "/dev", "/run/credentials", "/tmp/.mount_")):
                     continue
@@ -1085,6 +1100,8 @@ class TelemetryCollector:
         self._prev_net_time: float = 0.0
         self._cached_mounts: List[Dict[str, Any]] = []
         self._last_mount_scan: float = 0.0
+        self._mount_lock = threading.Lock()
+        self._mount_thread: Optional[threading.Thread] = None
         self._cached_ips: Dict[str, str] = {}
         self._last_ip_scan: float = 0.0
         self._cached_active_nics: List[str] = []
@@ -1094,6 +1111,24 @@ class TelemetryCollector:
     def close(self) -> None:
         self.nvml.close()
 
+    def _refresh_mounts_async(self, now: float, wait_sec: float = 0.0) -> List[Dict[str, Any]]:
+        """Run stat/statvfs on a daemon worker thread so a stalled mount never blocks telemetry."""
+        t = self._mount_thread
+        if t is None or not t.is_alive():
+            def worker() -> None:
+                vols = read_disk_mounts()
+                with self._mount_lock:
+                    self._cached_mounts = vols
+                    self._last_mount_scan = time.monotonic()
+
+            t = threading.Thread(target=worker, daemon=True)
+            self._mount_thread = t
+            self._last_mount_scan = now
+            t.start()
+        if wait_sec > 0.0 and t is not None:
+            t.join(timeout=wait_sec)
+        with self._mount_lock:
+            return list(self._cached_mounts)
     def _read_fast_cpu_temp(self, now: float) -> Optional[float]:
         if not self._cpu_temp_path:
             return None
@@ -1278,11 +1313,15 @@ class TelemetryCollector:
             self._prev_disk = disk_raw
             self._prev_disk_time = now
 
-        if ("disk" in mods or det_disk) and (not self._cached_mounts or det_disk or (now - self._last_mount_scan >= 10.0)):
-            self._cached_mounts = read_disk_mounts()
-            self._last_mount_scan = now
+        refresh_gap = 3.0 if det_disk else 10.0
+        if ("disk" in mods or det_disk) and (not self._cached_mounts or (now - self._last_mount_scan >= refresh_gap)):
+            wait_s = 0.01 if not self._cached_mounts else 0.0
+            mounts_snapshot = self._refresh_mounts_async(now, wait_sec=wait_s)
+        else:
+            with self._mount_lock:
+                mounts_snapshot = list(self._cached_mounts)
 
-        root_vol = self._cached_mounts[0] if self._cached_mounts else None
+        root_vol = mounts_snapshot[0] if mounts_snapshot else None
         disk_data: Dict[str, Any] = {
             "readRate": round(total_read_rate, 1),
             "writeRate": round(total_write_rate, 1),
@@ -1291,7 +1330,7 @@ class TelemetryCollector:
             "freeBytes": root_vol["freeBytes"] if root_vol else 0,
             "totalBytes": root_vol["totalBytes"] if root_vol else 0,
             "rootMount": root_vol["mount"] if root_vol else "/",
-            "volumes": self._cached_mounts if det_disk else [],
+            "volumes": mounts_snapshot if det_disk else [],
             "drives": drives,
         }
 
@@ -1649,6 +1688,7 @@ def main() -> int:
         try:
             collector.sample(detail=True, network_mode=args.network_mode, want_cores=True, want_disk_io=True, want_gpu_temp=True)
             time.sleep(0.15)
+            collector._refresh_mounts_async(time.monotonic(), wait_sec=0.8)
             snap = collector.sample(detail=True, network_mode=args.network_mode, want_cores=True, want_disk_io=True, want_gpu_temp=True)
             sys.stdout.write(json.dumps(snap, indent=2) + "\n")
             sys.stdout.flush()

@@ -28,6 +28,8 @@ BarWidget {
   property var snapshot: demoMode ? Model.createDemoSample() : ({})
   property var history: demoMode ? Model.createDemoHistory() : Model.createHistoryStore()
   property bool hasSample: demoMode
+  property bool saveRetriedAfterMkdir: false
+  property double lastSampleTimeMs: 0
 
   // Active panel tab ("cpu"|"gpu"|"ram"|"disk"|"net"|"sensors"|"settings")
   property string activeTab: "cpu"
@@ -202,6 +204,7 @@ BarWidget {
 
   function saveConfig(cfg) {
     if (!configPath || demoMode) return
+    saveRetriedAfterMkdir = false
     configFile.setText(JSON.stringify(cfg, null, 2) + "\n")
   }
 
@@ -231,6 +234,7 @@ BarWidget {
     } catch (e) {
       return
     }
+    lastSampleTimeMs = Date.now()
     applySnapshot(parsed)
     if (bar && typeof bar.moduleWidgets === "function") {
       var peers = bar.moduleWidgets(moduleName)
@@ -300,7 +304,10 @@ BarWidget {
   onBarChanged: injectPanel()
   onOpenedChanged: notifyPrimaryControl(opened)
   onActiveTabChanged: if (opened) notifyPrimaryControl(activeTab !== "settings")
-  onSurfaceInactiveChanged: notifyPrimaryControl(!surfaceInactive)
+  onSurfaceInactiveChanged: {
+    if (!surfaceInactive) lastSampleTimeMs = Date.now()
+    notifyPrimaryControl(!surfaceInactive)
+  }
   onDemoModeChanged: {
     if (demoMode) {
       snapshot = Model.createDemoSample()
@@ -323,8 +330,14 @@ BarWidget {
     onLoadFailed: {
       root.configLoaded = true
     }
+    onSaved: {
+      root.saveRetriedAfterMkdir = false
+    }
     onSaveFailed: {
-      if (root.homeDir) {
+      // Retry at most once per explicit save after creating the config folder;
+      // avoids an unbounded helper spawn loop on read-only or invalid paths.
+      if (!root.saveRetriedAfterMkdir && root.homeDir && !mkdirProc.running) {
+        root.saveRetriedAfterMkdir = true
         mkdirProc.running = true
       }
     }
@@ -333,8 +346,8 @@ BarWidget {
   Process {
     id: mkdirProc
     command: ["mkdir", "-p", root.homeDir + "/.config/omarchy"]
-    onExited: {
-      if (root.configPath) {
+    onExited: function(exitCode, exitStatus) {
+      if (exitCode === 0 && root.configPath) {
         configFile.setText(JSON.stringify(root.fileConfig, null, 2) + "\n")
       }
     }
@@ -360,9 +373,25 @@ BarWidget {
     }
     onRunningChanged: {
       if (running) {
+        root.lastSampleTimeMs = Date.now()
         Qt.callLater(function() { root.sendCollectorControl(false) })
       } else if (root.isPrimary && !root.demoMode) {
         restartTimer.restart()
+      }
+    }
+  }
+
+  // Watchdog: restart a stalled collector even if it has not exited (e.g. hung driver/sysfs)
+  Timer {
+    id: watchdogTimer
+    interval: 4000
+    repeat: true
+    running: root.isPrimary && !root.demoMode && collectorProc.running && !root.allSurfacesInactive()
+    onTriggered: {
+      var stallLimitMs = Math.max(8000, root.effectiveConfig.intervalMs * 4)
+      if (root.lastSampleTimeMs > 0 && (Date.now() - root.lastSampleTimeMs) > stallLimitMs) {
+        root.lastSampleTimeMs = Date.now()
+        collectorProc.running = false
       }
     }
   }

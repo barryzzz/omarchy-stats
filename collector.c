@@ -36,6 +36,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -989,6 +990,11 @@ typedef struct {
 } MountEntry;
 
 typedef struct {
+    int count;
+    MountEntry mounts[MAX_MOUNTS];
+} MountPayload;
+
+typedef struct {
     int fd_diskstats;
     DiskEntry drives[MAX_DISKS];
     int drive_count;
@@ -998,6 +1004,14 @@ typedef struct {
     MountEntry mounts[MAX_MOUNTS];
     int mount_count;
     double last_mount_time;
+    bool mount_ever_probed;
+
+    /* Non-blocking forked mount probe so stalled mounts never block telemetry */
+    pid_t probe_pid;
+    int probe_fd;
+    double probe_start;
+    MountPayload probe_buf;
+    size_t probe_bytes;
 } DiskState;
 
 static bool is_physical_disk(const char *dev) {
@@ -1037,9 +1051,11 @@ static bool is_pseudo_fs(const char *fs) {
         "autofs","binfmt_misc","bpf","cgroup","cgroup2","configfs","debugfs",
         "devpts","devtmpfs","efivarfs","fuse.gvfsd-fuse","fuse.portal","fusectl",
         "hugetlbfs","mqueue","nsfs","overlay","proc","pstore","ramfs",
-        "rpc_pipefs","securityfs","selinuxfs","squashfs","sysfs","tmpfs","tracefs",NULL
+        "rpc_pipefs","securityfs","selinuxfs","squashfs","sysfs","tmpfs","tracefs",
+        "nfs","nfs4","cifs","smb3","smbfs","9p","afs","ceph","glusterfs",
+        "lustre","davfs","ncpfs","ocfs2","gfs2",NULL
     };
-    if (!strncmp(fs, "fuse.appimage", 13)) return true;
+    if (!strncmp(fs, "fuse.", 5)) return true;
     for (int i = 0; skip[i]; i++) if (!strcmp(fs, skip[i])) return true;
     return false;
 }
@@ -1054,8 +1070,8 @@ static int cmp_mounts(const void *a, const void *b) {
     return strcmp(ma->mount, mb->mount);
 }
 
-static void disk_scan_mounts(DiskState *ds) {
-    ds->mount_count = 0;
+static void disk_scan_mounts_into(MountPayload *out) {
+    memset(out, 0, sizeof(*out));
     FILE *f = fopen("/proc/self/mounts", "r");
     if (!f) return;
     char line[512];
@@ -1085,15 +1101,15 @@ static void disk_scan_mounts(DiskState *ds) {
         if (stat(mnt, &st) != 0) continue;
 
         int dup = -1;
-        for (int i = 0; i < ds->mount_count; i++) {
-            if (ds->mounts[i].st_dev == st.st_dev || !strcmp(ds->mounts[i].device, src)) {
+        for (int i = 0; i < out->count; i++) {
+            if (out->mounts[i].st_dev == st.st_dev || !strcmp(out->mounts[i].device, src)) {
                 dup = i;
                 break;
             }
         }
         if (dup >= 0) {
             bool better = (!strcmp(mnt, "/")) ||
-                          (strcmp(ds->mounts[dup].mount, "/") != 0 && strlen(mnt) < strlen(ds->mounts[dup].mount));
+                          (strcmp(out->mounts[dup].mount, "/") != 0 && strlen(mnt) < strlen(out->mounts[dup].mount));
             if (!better) continue;
         }
         struct statvfs sv;
@@ -1103,10 +1119,10 @@ static void disk_scan_mounts(DiskState *ds) {
         uint64_t free_all = (uint64_t)sv.f_bfree * (uint64_t)sv.f_frsize;
         uint64_t used = total > free_all ? (total - free_all) : 0;
 
-        int idx = dup >= 0 ? dup : ds->mount_count;
+        int idx = dup >= 0 ? dup : out->count;
         if (idx >= MAX_MOUNTS) continue;
-        if (dup < 0) ds->mount_count++;
-        MountEntry *m = &ds->mounts[idx];
+        if (dup < 0) out->count++;
+        MountEntry *m = &out->mounts[idx];
         snprintf(m->mount, sizeof(m->mount), "%.63s", mnt);
         snprintf(m->device, sizeof(m->device), "%.63s", src);
         snprintf(m->fs_type, sizeof(m->fs_type), "%.23s", fstype);
@@ -1117,13 +1133,114 @@ static void disk_scan_mounts(DiskState *ds) {
         m->used_pct = total > 0 ? round((double)used * 1000.0 / (double)total) / 10.0 : 0.0;
     }
     fclose(f);
-    if (ds->mount_count > 1) qsort(ds->mounts, (size_t)ds->mount_count, sizeof(MountEntry), cmp_mounts);
-    if (ds->mount_count > 8) ds->mount_count = 8;
+    if (out->count > 1) qsort(out->mounts, (size_t)out->count, sizeof(MountEntry), cmp_mounts);
+    if (out->count > 8) out->count = 8;
 }
 
 static void disk_init(DiskState *ds) {
     memset(ds, 0, sizeof(*ds));
     ds->fd_diskstats = open("/proc/diskstats", O_RDONLY | O_CLOEXEC);
+    ds->probe_pid = -1;
+    ds->probe_fd = -1;
+}
+
+static void disk_probe_finish(DiskState *ds, bool timed_out, double now) {
+    if (ds->probe_fd >= 0) {
+        close(ds->probe_fd);
+        ds->probe_fd = -1;
+    }
+    if (ds->probe_pid > 0) {
+        if (timed_out) kill(ds->probe_pid, SIGKILL);
+        waitpid(ds->probe_pid, NULL, WNOHANG);
+        ds->probe_pid = -1;
+    }
+    ds->probe_bytes = 0;
+    ds->last_mount_time = now;
+}
+
+static void disk_probe_poll(DiskState *ds, double now, int wait_ms) {
+    /* Reap any previously abandoned mount-probe child once it exits D-state */
+    while (waitpid(-1, NULL, WNOHANG) > 0) {}
+
+    if (ds->probe_pid <= 0 || ds->probe_fd < 0) return;
+
+    if (wait_ms > 0) {
+        struct pollfd pfd = { .fd = ds->probe_fd, .events = POLLIN };
+        (void)poll(&pfd, 1, wait_ms);
+    }
+
+    char *dst = (char *)&ds->probe_buf;
+    for (;;) {
+        size_t rem = sizeof(MountPayload) - ds->probe_bytes;
+        if (rem == 0) break;
+        ssize_t r = read(ds->probe_fd, dst + ds->probe_bytes, rem);
+        if (r > 0) {
+            ds->probe_bytes += (size_t)r;
+            if (ds->probe_bytes == sizeof(MountPayload)) break;
+        } else if (r == 0) {
+            break;
+        } else {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            disk_probe_finish(ds, true, now);
+            return;
+        }
+    }
+
+    if (ds->probe_bytes == sizeof(MountPayload)) {
+        int cnt = ds->probe_buf.count;
+        if (cnt >= 0 && cnt <= MAX_MOUNTS) {
+            ds->mount_count = cnt;
+            if (cnt > 0) memcpy(ds->mounts, ds->probe_buf.mounts, (size_t)cnt * sizeof(MountEntry));
+        }
+        disk_probe_finish(ds, false, now);
+        return;
+    }
+
+    if ((now - ds->probe_start) > 2.0) {
+        disk_probe_finish(ds, true, now);
+    }
+}
+
+static void disk_probe_start(DiskState *ds, double now) {
+    if (ds->probe_pid > 0) return;
+    int fds[2];
+    if (pipe2(fds, O_CLOEXEC | O_NONBLOCK) != 0) return;
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return;
+    }
+    if (pid == 0) {
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+        close(fds[0]);
+        MountPayload payload;
+        disk_scan_mounts_into(&payload);
+        /* Set blocking for single atomic write of MountPayload (~3 KB < PIPE_BUF) */
+        int fl = fcntl(fds[1], F_GETFL, 0);
+        if (fl >= 0) fcntl(fds[1], F_SETFL, fl & ~O_NONBLOCK);
+        const char *src = (const char *)&payload;
+        size_t off = 0;
+        while (off < sizeof(payload)) {
+            ssize_t w = write(fds[1], src + off, sizeof(payload) - off);
+            if (w <= 0) break;
+            off += (size_t)w;
+        }
+        close(fds[1]);
+        _exit(0);
+    }
+    close(fds[1]);
+    ds->probe_pid = pid;
+    ds->probe_fd = fds[0];
+    ds->probe_start = now;
+    ds->probe_bytes = 0;
+    ds->mount_ever_probed = true;
+}
+
+static void disk_close(DiskState *ds) {
+    if (ds->fd_diskstats >= 0) { close(ds->fd_diskstats); ds->fd_diskstats = -1; }
+    if (ds->probe_pid > 0) disk_probe_finish(ds, true, 0.0);
 }
 
 static void disk_sample(DiskState *ds, bool want_io, bool detail_disk, double now) {
@@ -1186,9 +1303,13 @@ static void disk_sample(DiskState *ds, bool want_io, bool detail_disk, double no
         ds->prev_io_time = now;
     }
 
-    if (ds->mount_count == 0 || detail_disk || (now - ds->last_mount_time >= 10.0)) {
-        disk_scan_mounts(ds);
-        ds->last_mount_time = now;
+    /* Drain any in-flight mount probe first, then start a new async probe when due */
+    disk_probe_poll(ds, now, 0);
+    double refresh_gap = detail_disk ? 3.0 : 10.0;
+    if (ds->probe_pid <= 0 && (!ds->mount_ever_probed || (now - ds->last_mount_time >= refresh_gap))) {
+        disk_probe_start(ds, now);
+        /* Give fast local mounts up to 5ms to reply on the very first probe */
+        if (ds->mount_count == 0) disk_probe_poll(ds, mono_sec(), 5);
     }
 }
 
@@ -2206,6 +2327,8 @@ int main(int argc, char **argv) {
         emit_snapshot(&jb, &cs, &rs, &gs, &ds, &ns, &ss, &ps, &cfg);
         struct timespec ts = { 0, 150000000 };
         nanosleep(&ts, NULL);
+        /* Bounded wait (up to 800ms) for async mount probe so --once never hangs */
+        if (ds.probe_pid > 0) disk_probe_poll(&ds, mono_sec(), 800);
         emit_snapshot(&jb, &cs, &rs, &gs, &ds, &ns, &ss, &ps, &cfg);
         fwrite(jb.data, 1, jb.len, stdout);
         fflush(stdout);
@@ -2286,7 +2409,7 @@ int main(int argc, char **argv) {
     if (cs.fd_loadavg >= 0) close(cs.fd_loadavg);
     if (cs.fd_uptime >= 0) close(cs.fd_uptime);
     if (rs.fd_meminfo >= 0) close(rs.fd_meminfo);
-    if (ds.fd_diskstats >= 0) close(ds.fd_diskstats);
+    disk_close(&ds);
     if (ss.fd_cpu_temp >= 0) close(ss.fd_cpu_temp);
     net_close_fds(&ns);
     gpu_close(&gs);

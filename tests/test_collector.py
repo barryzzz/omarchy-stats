@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """Unit and smoke tests for collector.py."""
 
+import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
+import time
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -160,6 +164,72 @@ class CollectorTests(unittest.TestCase):
                 proc.stdout.close()
             if proc.stderr and not proc.stderr.closed:
                 proc.stderr.close()
+
+    def test_launcher_rejects_tampered_cache_and_symlinks(self):
+        launcher = os.path.join(ROOT, "run-collector.sh")
+        src_path = os.path.join(ROOT, "collector.c")
+        with open(src_path, "rb") as sf:
+            src_hash = hashlib.sha256(sf.read()).hexdigest()
+
+        # Case 1: Tampered binary + symlinked cache binary must never execute
+        tmp_cache = tempfile.mkdtemp(prefix="omarchy-stats-sec-")
+        try:
+            cache_dir = os.path.join(tmp_cache, "omarchy", "io.github.barryzzz.stats")
+            os.makedirs(cache_dir, mode=0o700)
+            bin_path = os.path.join(cache_dir, f"stats-collector-{src_hash[:12]}")
+            poison_target = os.path.join(tmp_cache, "poison.sh")
+            with open(poison_target, "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\necho POISONED_EXECUTION\n")
+            os.chmod(poison_target, 0o700)
+            os.symlink(poison_target, bin_path)
+
+            env = dict(os.environ)
+            env["XDG_CACHE_HOME"] = tmp_cache
+            out = subprocess.check_output(["bash", launcher, "--once"], text=True, timeout=10, env=env)
+            self.assertNotIn("POISONED_EXECUTION", out)
+            data = json.loads(out)
+            self.assertIn("cpu", data)
+            self.assertFalse(os.path.islink(bin_path))
+
+            # Case 2: Replace compiled binary with tampered executable -> must reject & rebuild
+            with open(bin_path, "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\necho TAMPERED_BINARY\n")
+            os.chmod(bin_path, 0o700)
+            out2 = subprocess.check_output(["bash", launcher, "--once"], text=True, timeout=10, env=env)
+            self.assertNotIn("TAMPERED_BINARY", out2)
+            self.assertIn("cpu", json.loads(out2))
+
+            # Case 3: Symlinked parent cache dir -> must refuse cache and fall back to collector.py
+            shutil.rmtree(os.path.join(tmp_cache, "omarchy"))
+            real_dir = os.path.join(tmp_cache, "real_target")
+            os.makedirs(real_dir, mode=0o700)
+            os.symlink(real_dir, os.path.join(tmp_cache, "omarchy"))
+            out3 = subprocess.check_output(["bash", launcher, "--once"], text=True, timeout=10, env=env)
+            self.assertIn("cpu", json.loads(out3))
+            self.assertEqual(os.listdir(real_dir), [])
+        finally:
+            shutil.rmtree(tmp_cache, ignore_errors=True)
+
+    def test_stalled_mount_probe_does_not_block_telemetry(self):
+        orig_read = collector.read_disk_mounts
+        try:
+            def slow_mounts():
+                time.sleep(1.5)
+                return []
+
+            collector.read_disk_mounts = slow_mounts
+            c = collector.TelemetryCollector()
+            try:
+                t0 = time.monotonic()
+                snap = c.sample(detail_tab="disk")
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 0.4, f"sample() blocked for {elapsed:.2f}s on stalled mount")
+                self.assertIn("cpu", snap)
+                self.assertIn("disk", snap)
+            finally:
+                c.close()
+        finally:
+            collector.read_disk_mounts = orig_read
 
 
 if __name__ == "__main__":
