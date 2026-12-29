@@ -1,0 +1,143 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.barryzzz.stats",
+  "name": "Stats",
+  "version": "1.0.0",
+  "author": "barryzzz",
+  "license": "MIT",
+  "homepage": "https://github.com/barryzzz/omarchy-stats",
+  "description": "System monitor for the Omarchy bar inspired by exelban/stats: CPU, GPU, RAM, Disk, Network, and Sensors.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Stats",
+    "description": "Live CPU, GPU, RAM, Disk, Network, and Sensors monitor with mini bar charts and detail panels.",
+    "category": "System",
+    "aliases": [
+      "stats",
+      "system-monitor",
+      "network-speed",
+      "cpu",
+      "gpu",
+      "ram",
+      "disk",
+      "sensors"
+    ],
+    "allowMultiple": true,
+    "defaultSection": "right",
+    "defaults": {
+      "modules": [
+        "cpu",
+        "ram",
+        "gpu",
+        "disk",
+        "net",
+        "sensors"
+      ],
+      "intervalMs": 1000,
+      "tempUnit": "C",
+      "networkBits": false,
+      "networkMode": "physical",
+      "colorAlerts": true,
+      "showLabels": true
+    },
+    "schema": [
+      {
+        "key": "modules",
+        "type": "multiselect",
+        "label": "Modules",
+        "description": "Choose which hardware modules appear in this bar widget.",
+        "noSelectionText": "Default modules",
+        "placeholderText": "Search modules...",
+        "emptyText": "No modules",
+        "options": [
+          {
+            "value": "cpu",
+            "label": "CPU",
+            "description": "Processor load, per-core bars, frequency, and top processes"
+          },
+          {
+            "value": "gpu",
+            "label": "GPU",
+            "description": "Graphics utilization, VRAM, temperature, and power"
+          },
+          {
+            "value": "ram",
+            "label": "RAM",
+            "description": "Memory usage, breakdown, swap, and top processes"
+          },
+          {
+            "value": "disk",
+            "label": "Disk",
+            "description": "Storage capacity and live read/write throughput"
+          },
+          {
+            "value": "net",
+            "label": "Network",
+            "description": "Live download/upload speed and interface details"
+          },
+          {
+            "value": "sensors",
+            "label": "Sensors",
+            "description": "Hardware temperatures, fans, power, and voltages"
+          }
+        ]
+      },
+      {
+        "key": "intervalMs",
+        "type": "integer",
+        "label": "Refresh interval (ms)",
+        "min": 500,
+        "max": 10000,
+        "step": 500,
+        "defaultValue": 1000
+      },
+      {
+        "key": "tempUnit",
+        "type": "enum",
+        "label": "Temperature unit",
+        "options": [
+          "C",
+          "F"
+        ],
+        "defaultValue": "C"
+      },
+      {
+        "key": "networkBits",
+        "type": "boolean",
+        "label": "Network speed in bits/s",
+        "description": "Display network throughput in Kbps/Mbps instead of KB/s / MB/s.",
+        "defaultValue": false
+      },
+      {
+        "key": "networkMode",
+        "type": "enum",
+        "label": "Network interface scope",
+        "options": [
+          "physical",
+          "all"
+        ],
+        "defaultValue": "physical",
+        "description": "Physical counts hardware NICs only (ignoring VPN/proxy TUNs); all counts every non-loopback interface."
+      },
+      {
+        "key": "colorAlerts",
+        "type": "boolean",
+        "label": "Color alerts",
+        "description": "Tint bar values with theme warning/urgent colors under high load or temperature.",
+        "defaultValue": true
+      },
+      {
+        "key": "showLabels",
+        "type": "boolean",
+        "label": "Show module labels",
+        "description": "Show short prefixes (CPU/GPU/RAM) or icons beside bar charts and readouts.",
+        "defaultValue": true
+      }
+    ]
+  }
+}
