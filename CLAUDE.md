@@ -5,8 +5,8 @@ This file provides guidance to coding agents when working with this repository.
 ## What this is
 
 **Stats for Omarchy** (`omarchy-stats`, plugin id `io.github.barryzzz.stats`,
-v1.0.0; formerly `omarchy-network-speed`) — a `bar-widget` plugin for the
-Omarchy Quattro shell inspired by macOS `exelban/stats` (by Serhiy Mytrovtsiy).
+v1.0.0) — a `bar-widget` plugin for the Omarchy Quattro shell inspired by macOS
+`exelban/stats` (by Serhiy Mytrovtsiy).
 It displays customizable live hardware monitors (**CPU, GPU, RAM, Disk,
 Network, Sensors/Fans**) side-by-side in the status bar with a rich tabbed
 detail + settings panel.
@@ -38,17 +38,14 @@ omarchy-shell shell hide io.github.barryzzz.stats
 
 - `manifest.json` — Plugin id `io.github.barryzzz.stats`, `kinds: ["bar-widget"]`,
   `allowMultiple: true`, with full `barWidget.schema` and `defaults`.
-- `collector.py` — Persistent stdlib-only Python 3 telemetry daemon (also
-  supports `--once`). Reads `/proc/stat`, `/proc/meminfo`, `/proc/loadavg`,
-  `/proc/uptime`, `/proc/diskstats`, `/proc/self/mounts` + `os.statvfs`,
-  `/sys/class/net/*` + `SIOCGIFADDR` ioctl, `/sys/class/hwmon/hwmon*`,
-  `/sys/class/drm/*` (AMD/Intel GPU), and in-process NVIDIA NVML via `ctypes`
-  (`libnvidia-ml.so.1`, fallback `nvidia-smi`). Heavy fields (per-core array,
-  top 5 CPU/RAM processes, full interface/sensor/volume lists) are collected
-  only when `detail: true` (panel open) or when `cores` bar style is active.
-  Accepts NDJSON control messages on stdin (`intervalMs`, `detail`,
-  `networkMode`, `wantCores`, `refresh`) and exits cleanly on stdin EOF or
-  parent death (`PR_SET_PDEATHSIG`).
+- `collector.c` + `run-collector.sh` + `collector.py` — Native C11 telemetry
+  daemon auto-compiled once into `$XDG_CACHE_HOME/omarchy/` (with transparent
+  fallback to `collector.py` when no C compiler is present). Uses kept-open FDs
+  with `pread()`, module bitmask filtering, active-tab detail routing
+  (`detailTab`), 1-file cached CPU temp polling (avoiding NVMe SMART wakeups
+  while closed), lazy NVML `dlopen` with util-only fast path (~0.09 ms), and
+  zero-CPU `poll()` pause when the bar is hidden/fullscreen/locked. Exits
+  cleanly on stdin EOF or parent death (`PR_SET_PDEATHSIG`).
 - `Model.js` — Pure JS (Node-testable): config defaults & merging
   (`mergeConfig(fileConfig, shellSettings)`), module/style helpers, 60-sample
   history ring buffers, rate/byte/bit/temp/freq/power/uptime formatters,
@@ -67,10 +64,13 @@ omarchy-shell shell hide io.github.barryzzz.stats
   `heldButtons`, `tooltipHovered`) so clicks, hover tooltips, and bar
   drag-to-reorder work natively. Renders Mini, Line sparkline, Bar meter,
   Multi-core equalizer, Stacked speed, and Vertical-bar modes.
-- `charts/LineChart.qml`, `charts/BarMeter.qml` — Canvas charts shared between
-  compact bar slots and full-width detail panels.
+- `charts/LineChart.qml`, `charts/BarMeter.qml` — GPU-batched `QtQuick.Shapes`
+  (`PathPolyline`) and pure Scene Graph `Rectangle` charts (zero `Canvas`
+  threads or FBO backing buffers) shared between compact bar slots and
+  full-width detail panels.
 - `Panel.qml` + `views/{Cpu,Gpu,Ram,Disk,Network,Sensors,Settings}View.qml` —
-  `Panel` + `KeyboardPanel` + `PanelKeyCatcher` popup dashboard with module tab
+  `Panel` + `KeyboardPanel` + `PanelKeyCatcher` popup dashboard with a single
+  lazy active-tab `Loader` (zero views instantiated while closed), module tab
   bar, live history charts, per-core/process/volume/interface/sensor tables,
   and visual Settings UI.
 - `i18n/en.json`, `i18n/zh-CN.json` — Live Omarchy `Commons.Translations`

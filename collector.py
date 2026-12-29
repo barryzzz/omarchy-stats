@@ -173,12 +173,13 @@ class NvmlReader:
                 continue
         return False
 
-    def read_gpus(self) -> List[Dict[str, Any]]:
+    def read_gpus(self, full_detail: bool = True, want_temp: bool = True) -> List[Dict[str, Any]]:
         if not self._ensure_init() or not self._lib:
             return []
         lib = self._lib
         out: List[Dict[str, Any]] = []
-        for idx, (h, name) in enumerate(self._handles):
+        limit = len(self._handles) if full_detail else 1
+        for idx, (h, name) in enumerate(self._handles[:limit]):
             entry: Dict[str, Any] = {
                 "id": f"nvidia:{idx}",
                 "name": name,
@@ -201,46 +202,47 @@ class NvmlReader:
                     entry["memUtilPct"] = float(util.memory)
             except Exception:
                 pass
-            try:
-                mem = _NvmlMemory()
-                if lib.nvmlDeviceGetMemoryInfo(h, ctypes.byref(mem)) == 0:
-                    entry["vramUsedBytes"] = int(mem.used)
-                    entry["vramTotalBytes"] = int(mem.total)
-                    if mem.total > 0:
-                        entry["vramPct"] = round((mem.used / mem.total) * 100.0, 1)
-            except Exception:
-                pass
-            try:
-                temp = ctypes.c_uint(0)
-                if lib.nvmlDeviceGetTemperature(h, 0, ctypes.byref(temp)) == 0:
-                    entry["tempC"] = float(temp.value)
-            except Exception:
-                pass
-            try:
-                pwr = ctypes.c_uint(0)
-                if lib.nvmlDeviceGetPowerUsage(h, ctypes.byref(pwr)) == 0:
-                    entry["powerW"] = round(pwr.value / 1000.0, 1)
-            except Exception:
-                pass
-            try:
-                plim = ctypes.c_uint(0)
-                if lib.nvmlDeviceGetEnforcedPowerLimit(h, ctypes.byref(plim)) == 0:
-                    entry["powerLimitW"] = round(plim.value / 1000.0, 1)
-            except Exception:
-                pass
-            try:
-                fan = ctypes.c_uint(0)
-                if lib.nvmlDeviceGetFanSpeed(h, ctypes.byref(fan)) == 0:
-                    entry["fanPct"] = float(fan.value)
-            except Exception:
-                pass
-            try:
-                clk = ctypes.c_uint(0)
-                # NVML_CLOCK_GRAPHICS = 0
-                if lib.nvmlDeviceGetClockInfo(h, 0, ctypes.byref(clk)) == 0:
-                    entry["clockMhz"] = int(clk.value)
-            except Exception:
-                pass
+            if full_detail or want_temp:
+                try:
+                    temp = ctypes.c_uint(0)
+                    if lib.nvmlDeviceGetTemperature(h, 0, ctypes.byref(temp)) == 0:
+                        entry["tempC"] = float(temp.value)
+                except Exception:
+                    pass
+            if full_detail:
+                try:
+                    mem = _NvmlMemory()
+                    if lib.nvmlDeviceGetMemoryInfo(h, ctypes.byref(mem)) == 0:
+                        entry["vramUsedBytes"] = int(mem.used)
+                        entry["vramTotalBytes"] = int(mem.total)
+                        if mem.total > 0:
+                            entry["vramPct"] = round((mem.used / mem.total) * 100.0, 1)
+                except Exception:
+                    pass
+                try:
+                    pwr = ctypes.c_uint(0)
+                    if lib.nvmlDeviceGetPowerUsage(h, ctypes.byref(pwr)) == 0:
+                        entry["powerW"] = round(pwr.value / 1000.0, 1)
+                except Exception:
+                    pass
+                try:
+                    plim = ctypes.c_uint(0)
+                    if lib.nvmlDeviceGetEnforcedPowerLimit(h, ctypes.byref(plim)) == 0:
+                        entry["powerLimitW"] = round(plim.value / 1000.0, 1)
+                except Exception:
+                    pass
+                try:
+                    fan = ctypes.c_uint(0)
+                    if lib.nvmlDeviceGetFanSpeed(h, ctypes.byref(fan)) == 0:
+                        entry["fanPct"] = float(fan.value)
+                except Exception:
+                    pass
+                try:
+                    clk = ctypes.c_uint(0)
+                    if lib.nvmlDeviceGetClockInfo(h, 0, ctypes.byref(clk)) == 0:
+                        entry["clockMhz"] = int(clk.value)
+                except Exception:
+                    pass
             out.append(entry)
         return out
 
@@ -1031,11 +1033,49 @@ class ProcessScanner:
 # ---------------------------------------------------------------------------
 
 
+def discover_cpu_temp_path() -> Optional[str]:
+    """Locate the single best CPU package temp file once so bar polling skips NVMe hwmon."""
+    best_path: Optional[str] = None
+    best_prio = 99
+    for hdir in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+        chip = read_text(f"{hdir}/name").lower()
+        is_cpu = chip in ("coretemp", "k10temp", "zenpower", "cpu_thermal", "thinkpad")
+        is_acpi = chip == "acpitz"
+        if not is_cpu and not is_acpi:
+            continue
+        try:
+            entries = os.listdir(hdir)
+        except OSError:
+            continue
+        for fn in entries:
+            m = re.match(r"^temp(\d+)_input$", fn)
+            if not m:
+                continue
+            idx = m.group(1)
+            lbl = read_text(f"{hdir}/temp{idx}_label").lower()
+            prio = 50
+            if is_cpu and ("package" in lbl or "tctl" in lbl or "tdie" in lbl or "cpu" in lbl):
+                prio = 0
+            elif is_cpu:
+                prio = 10
+            elif is_acpi:
+                prio = 20
+            if prio < best_prio:
+                best_prio = prio
+                best_path = f"{hdir}/{fn}"
+    return best_path
+
+
 class TelemetryCollector:
     def __init__(self) -> None:
         self.cpu_model, self.cpu_cores = read_cpu_model_and_count()
         self.nvml = NvmlReader()
         self.proc_scanner = ProcessScanner()
+        self._cpu_temp_path = discover_cpu_temp_path()
+        self._cached_cpu_temp: Optional[float] = None
+        self._last_cpu_temp_scan: float = 0.0
+        self._cached_gpu_temp: Optional[float] = None
+        self._last_gpu_temp_scan: float = 0.0
 
         self._prev_cpu_agg: Optional[Tuple[int, ...]] = None
         self._prev_cpu_cores: List[Tuple[int, ...]] = []
@@ -1047,91 +1087,149 @@ class TelemetryCollector:
         self._last_mount_scan: float = 0.0
         self._cached_ips: Dict[str, str] = {}
         self._last_ip_scan: float = 0.0
+        self._cached_active_nics: List[str] = []
+        self._cached_nic_mode: str = ""
+        self._last_nic_topo_scan: float = 0.0
 
     def close(self) -> None:
         self.nvml.close()
+
+    def _read_fast_cpu_temp(self, now: float) -> Optional[float]:
+        if not self._cpu_temp_path:
+            return None
+        if self._last_cpu_temp_scan > 0 and (now - self._last_cpu_temp_scan) < 2.0:
+            return self._cached_cpu_temp
+        raw = read_int(self._cpu_temp_path)
+        if raw is not None:
+            val = round(raw / 1000.0, 1)
+            if -50.0 <= val <= 200.0:
+                self._cached_cpu_temp = val
+                self._last_cpu_temp_scan = now
+        return self._cached_cpu_temp
 
     def sample(
         self,
         detail: bool = False,
         network_mode: str = "physical",
         want_cores: bool = False,
+        detail_tab: str = "",
+        enabled_modules: Optional[Set[str]] = None,
+        want_disk_io: bool = False,
+        want_gpu_temp: bool = False,
     ) -> Dict[str, Any]:
         now = time.monotonic()
+        mods = enabled_modules if enabled_modules else {"cpu", "gpu", "ram", "disk", "net", "sensors"}
+
+        det_all = detail and not detail_tab
+        det_cpu = det_all or detail_tab == "cpu"
+        det_gpu = det_all or detail_tab == "gpu"
+        det_ram = det_all or detail_tab == "ram"
+        det_disk = det_all or detail_tab == "disk"
+        det_net = det_all or detail_tab == "net"
+        det_sens = det_all or detail_tab == "sensors"
 
         # 1. CPU
-        agg, cores = parse_proc_stat()
-        cpu_b = cpu_delta_breakdown(self._prev_cpu_agg, agg)
+        agg: Optional[Tuple[int, ...]] = None
+        cpu_b = {"usagePct": 0.0, "userPct": 0.0, "systemPct": 0.0, "iowaitPct": 0.0, "idlePct": 100.0}
         per_core: List[float] = []
-        if (detail or want_cores) and cores:
-            if len(self._prev_cpu_cores) == len(cores):
-                for prev_c, curr_c in zip(self._prev_cpu_cores, cores):
-                    per_core.append(cpu_delta_breakdown(prev_c, curr_c)["usagePct"])
-            else:
-                per_core = [0.0] * len(cores)
-        self._prev_cpu_agg = agg
-        self._prev_cpu_cores = cores
+        if "cpu" in mods or det_cpu or det_ram:
+            agg, cores = parse_proc_stat()
+            cpu_b = cpu_delta_breakdown(self._prev_cpu_agg, agg)
+            if (det_cpu or want_cores) and cores:
+                if len(self._prev_cpu_cores) == len(cores):
+                    for prev_c, curr_c in zip(self._prev_cpu_cores, cores):
+                        per_core.append(cpu_delta_breakdown(prev_c, curr_c)["usagePct"])
+                else:
+                    per_core = [0.0] * len(cores)
+            self._prev_cpu_agg = agg
+            self._prev_cpu_cores = cores
 
-        freq_avg, freq_max = read_cpu_freq_mhz()
-        loadavg = read_loadavg()
-        uptime_sec = read_uptime_sec()
+        freq_avg, freq_max = read_cpu_freq_mhz() if det_cpu else (None, None)
+        loadavg = read_loadavg() if det_cpu else [0.0, 0.0, 0.0]
+        uptime_sec = read_uptime_sec() if det_cpu else 0
 
         # 2. RAM
-        ram = read_meminfo()
-
-        # 3. Sensors (hwmon)
-        hwmon = read_hwmon_sensors()
-        cpu_temp = pick_cpu_temp(hwmon["temps"])
-
-        # 4. GPU (NVML -> amdgpu/intel sysfs -> optional nvidia-smi fallback)
-        gpus = self.nvml.read_gpus()
-        sysfs_gpus = read_sysfs_gpus()
-        if not gpus and not sysfs_gpus:
-            gpus = read_nvidia_smi_fallback()
+        if "ram" in mods or det_ram:
+            ram = read_meminfo()
         else:
-            gpus.extend(sysfs_gpus)
+            ram = {
+                "totalBytes": 0, "usedBytes": 0, "availableBytes": 0, "freeBytes": 0,
+                "buffersBytes": 0, "cachedBytes": 0, "activeBytes": 0, "usedPct": 0.0,
+                "swapTotalBytes": 0, "swapUsedBytes": 0, "swapPct": 0.0,
+                "pressure": "normal", "psiAvg10": None,
+            }
 
-        # Merge NVIDIA GPU temp/power/fan into Sensors list for full visibility
+        # 3. Sensors (fast 1-file CPU temp while closed; full hwmon ONLY on Sensors tab!)
+        if det_sens:
+            hwmon = read_hwmon_sensors()
+            cpu_temp = pick_cpu_temp(hwmon["temps"])
+            if cpu_temp is not None:
+                self._cached_cpu_temp = cpu_temp
+                self._last_cpu_temp_scan = now
+        else:
+            hwmon = {"temps": [], "fans": [], "powers": [], "voltages": []}
+            cpu_temp = self._read_fast_cpu_temp(now) if ("sensors" in mods or det_cpu) else self._cached_cpu_temp
+
+        # 4. GPU (util-only fast path while closed; full telemetry on GPU/Sensors tab)
+        do_gpu = ("gpu" in mods) or det_gpu or det_sens or ("sensors" in mods and want_gpu_temp)
+        gpus: List[Dict[str, Any]] = []
+        if do_gpu:
+            full_gpu = det_gpu or det_sens
+            query_gtemp = full_gpu or (want_gpu_temp and (self._cached_gpu_temp is None or (now - self._last_gpu_temp_scan) >= 3.0))
+            gpus = self.nvml.read_gpus(full_detail=full_gpu, want_temp=query_gtemp)
+            if gpus and gpus[0].get("tempC") is not None:
+                self._cached_gpu_temp = gpus[0]["tempC"]
+                self._last_gpu_temp_scan = now
+            elif gpus and self._cached_gpu_temp is not None:
+                gpus[0]["tempC"] = self._cached_gpu_temp
+            sysfs_gpus = read_sysfs_gpus()
+            if not gpus and not sysfs_gpus:
+                gpus = read_nvidia_smi_fallback()
+            else:
+                gpus.extend(sysfs_gpus)
+
+        # Merge NVIDIA GPU temp/power/fan into Sensors list when Sensors detail is open
         all_temps = list(hwmon["temps"])
         all_fans = list(hwmon["fans"])
         all_powers = list(hwmon["powers"])
-        for g in gpus:
-            if g["vendor"] == "NVIDIA":
-                if g.get("tempC") is not None:
-                    insert_at = 1 if (all_temps and ("package" in all_temps[0]["label"].lower() or "tctl" in all_temps[0]["label"].lower())) else 0
-                    all_temps.insert(
-                        insert_at,
-                        {
-                            "id": f"{g['id']}:temp",
-                            "chip": "nvidia",
-                            "label": f"{g['name']} Temp",
-                            "value": g["tempC"],
-                            "max": 83.0,
-                            "crit": 93.0,
-                            "kind": "temp",
-                        },
-                    )
-                if g.get("powerW") is not None:
-                    all_powers.append(
-                        {
-                            "id": f"{g['id']}:power",
-                            "chip": "nvidia",
-                            "label": f"{g['name']} Power",
-                            "value": g["powerW"],
-                            "kind": "power",
-                        }
-                    )
-                if g.get("fanPct") is not None:
-                    all_fans.append(
-                        {
-                            "id": f"{g['id']}:fan",
-                            "chip": "nvidia",
-                            "label": f"{g['name']} Fan",
-                            "value": int(round(g["fanPct"])),
-                            "unit": "%",
-                            "kind": "fan",
-                        }
-                    )
+        if det_sens:
+            for g in gpus:
+                if g["vendor"] == "NVIDIA":
+                    if g.get("tempC") is not None:
+                        insert_at = 1 if (all_temps and ("package" in all_temps[0]["label"].lower() or "tctl" in all_temps[0]["label"].lower())) else 0
+                        all_temps.insert(
+                            insert_at,
+                            {
+                                "id": f"{g['id']}:temp",
+                                "chip": "nvidia",
+                                "label": f"{g['name']} Temp",
+                                "value": g["tempC"],
+                                "max": 83.0,
+                                "crit": 93.0,
+                                "kind": "temp",
+                            },
+                        )
+                    if g.get("powerW") is not None:
+                        all_powers.append(
+                            {
+                                "id": f"{g['id']}:power",
+                                "chip": "nvidia",
+                                "label": f"{g['name']} Power",
+                                "value": g["powerW"],
+                                "kind": "power",
+                            }
+                        )
+                    if g.get("fanPct") is not None:
+                        all_fans.append(
+                            {
+                                "id": f"{g['id']}:fan",
+                                "chip": "nvidia",
+                                "label": f"{g['name']} Fan",
+                                "value": int(round(g["fanPct"])),
+                                "unit": "%",
+                                "kind": "fan",
+                            }
+                        )
 
         primary_gpu = gpus[0] if gpus else None
         gpu_data: Dict[str, Any] = {
@@ -1148,38 +1246,39 @@ class TelemetryCollector:
             "powerLimitW": primary_gpu["powerLimitW"] if primary_gpu else None,
             "fanPct": primary_gpu["fanPct"] if primary_gpu else None,
             "clockMhz": primary_gpu["clockMhz"] if primary_gpu else None,
-            "gpus": gpus if detail else [],
+            "gpus": gpus if det_gpu else [],
         }
 
-        # 5. Disk (physical I/O + mounts refreshed every 5s or when detail open)
-        disk_raw = read_diskstats_raw()
-        dt_disk = now - self._prev_disk_time if self._prev_disk_time > 0 else 0.0
+        # 5. Disk (I/O only when disk speed style or Disk tab; mounts every 10s while closed)
         total_read_rate = 0.0
         total_write_rate = 0.0
         drives: List[Dict[str, Any]] = []
-        for dev, (sr, sw, sec_size) in sorted(disk_raw.items()):
-            r_rate = 0.0
-            w_rate = 0.0
-            if dt_disk > 0 and dev in self._prev_disk:
-                psr, psw, _ = self._prev_disk[dev]
-                r_rate = max(0.0, (sr - psr) * sec_size / dt_disk)
-                w_rate = max(0.0, (sw - psw) * sec_size / dt_disk)
-            total_read_rate += r_rate
-            total_write_rate += w_rate
-            if detail:
-                model = sanitize_str(read_text(f"/sys/block/{dev}/device/model"), 40)
-                drives.append(
-                    {
-                        "name": dev,
-                        "model": model or dev,
-                        "readRate": round(r_rate, 1),
-                        "writeRate": round(w_rate, 1),
-                    }
-                )
-        self._prev_disk = disk_raw
-        self._prev_disk_time = now
+        if ("disk" in mods and want_disk_io) or det_disk:
+            disk_raw = read_diskstats_raw()
+            dt_disk = now - self._prev_disk_time if self._prev_disk_time > 0 else 0.0
+            for dev, (sr, sw, sec_size) in sorted(disk_raw.items()):
+                r_rate = 0.0
+                w_rate = 0.0
+                if dt_disk > 0 and dev in self._prev_disk:
+                    psr, psw, _ = self._prev_disk[dev]
+                    r_rate = max(0.0, (sr - psr) * sec_size / dt_disk)
+                    w_rate = max(0.0, (sw - psw) * sec_size / dt_disk)
+                total_read_rate += r_rate
+                total_write_rate += w_rate
+                if det_disk:
+                    model = sanitize_str(read_text(f"/sys/block/{dev}/device/model"), 40)
+                    drives.append(
+                        {
+                            "name": dev,
+                            "model": model or dev,
+                            "readRate": round(r_rate, 1),
+                            "writeRate": round(w_rate, 1),
+                        }
+                    )
+            self._prev_disk = disk_raw
+            self._prev_disk_time = now
 
-        if not self._cached_mounts or detail or (now - self._last_mount_scan >= 5.0):
+        if ("disk" in mods or det_disk) and (not self._cached_mounts or det_disk or (now - self._last_mount_scan >= 10.0)):
             self._cached_mounts = read_disk_mounts()
             self._last_mount_scan = now
 
@@ -1192,20 +1291,11 @@ class TelemetryCollector:
             "freeBytes": root_vol["freeBytes"] if root_vol else 0,
             "totalBytes": root_vol["totalBytes"] if root_vol else 0,
             "rootMount": root_vol["mount"] if root_vol else "/",
-            "volumes": self._cached_mounts if detail else [],
+            "volumes": self._cached_mounts if det_disk else [],
             "drives": drives,
         }
 
-        # 6. Network (physical NIC default vs all non-lo up NICs)
-        net_raw = read_net_interfaces_raw()
-        dt_net = now - self._prev_net_time if self._prev_net_time > 0 else 0.0
-        refresh_ips = not self._cached_ips or detail or (now - self._last_ip_scan >= 5.0)
-        if refresh_ips:
-            self._cached_ips = {
-                item["name"]: get_iface_ipv4(item["name"]) for item in net_raw if item["up"]
-            }
-            self._last_ip_scan = now
-
+        # 6. Network (fast path reads only active NIC rx/tx; full scan on Net tab or every 10s)
         active_names: List[str] = []
         sum_down = 0.0
         sum_up = 0.0
@@ -1215,57 +1305,91 @@ class TelemetryCollector:
         primary_speed: Optional[int] = None
         primary_signal: Optional[int] = None
         iface_rows: List[Dict[str, Any]] = []
-        next_prev_net: Dict[str, Tuple[int, int]] = {}
 
-        for item in net_raw:
-            name = item["name"]
-            rx = item["rxBytes"]
-            tx = item["txBytes"]
-            next_prev_net[name] = (rx, tx)
-            rx_rate = 0.0
-            tx_rate = 0.0
-            if dt_net > 0 and name in self._prev_net:
-                prx, ptx = self._prev_net[name]
-                rx_rate = max(0.0, (rx - prx) / dt_net)
-                tx_rate = max(0.0, (tx - ptx) / dt_net)
+        if "net" in mods or det_net:
+            dt_net = now - self._prev_net_time if self._prev_net_time > 0 else 0.0
+            need_full_net = det_net or self._cached_nic_mode != network_mode or (now - self._last_nic_topo_scan >= 10.0) or not self._cached_active_nics
+            next_prev_net: Dict[str, Tuple[int, int]] = dict(self._prev_net)
 
-            included = item["up"] and (
-                item["physical"] if network_mode != "all" else True
-            )
-            ipv4 = self._cached_ips.get(name, "")
-            if included:
-                active_names.append(name)
-                sum_down += rx_rate
-                sum_up += tx_rate
-                sum_rx += rx
-                sum_tx += tx
-                if not primary_ip and ipv4:
-                    primary_ip = ipv4
-                if primary_speed is None and item["speedMbps"] is not None:
-                    primary_speed = item["speedMbps"]
-                if primary_signal is None and item["signalDbm"] is not None:
-                    primary_signal = item["signalDbm"]
+            if not need_full_net:
+                for name in self._cached_active_nics:
+                    rx = read_int(f"/sys/class/net/{name}/statistics/rx_bytes")
+                    tx = read_int(f"/sys/class/net/{name}/statistics/tx_bytes")
+                    if rx is None or tx is None:
+                        need_full_net = True
+                        break
+                    next_prev_net[name] = (rx, tx)
+                    if dt_net > 0 and name in self._prev_net:
+                        prx, ptx = self._prev_net[name]
+                        sum_down += max(0.0, (rx - prx) / dt_net)
+                        sum_up += max(0.0, (tx - ptx) / dt_net)
+                    sum_rx += rx
+                    sum_tx += tx
+                    active_names.append(name)
 
-            if detail and (item["up"] or item["physical"]):
-                iface_rows.append(
-                    {
-                        "name": name,
-                        "physical": item["physical"],
-                        "up": item["up"],
-                        "included": included,
-                        "ipv4": ipv4,
-                        "speedMbps": item["speedMbps"],
-                        "isWifi": item["isWifi"],
-                        "signalDbm": item["signalDbm"],
-                        "downloadRate": round(rx_rate, 1),
-                        "uploadRate": round(tx_rate, 1),
-                        "totalRxBytes": rx,
-                        "totalTxBytes": tx,
+            if need_full_net:
+                active_names = []
+                sum_down = 0.0
+                sum_up = 0.0
+                sum_rx = 0
+                sum_tx = 0
+                net_raw = read_net_interfaces_raw()
+                if det_net or not self._cached_ips or (now - self._last_ip_scan >= 10.0):
+                    self._cached_ips = {
+                        item["name"]: get_iface_ipv4(item["name"]) for item in net_raw if item["up"]
                     }
-                )
+                    self._last_ip_scan = now
+                next_prev_net = {}
+                for item in net_raw:
+                    name = item["name"]
+                    rx = item["rxBytes"]
+                    tx = item["txBytes"]
+                    next_prev_net[name] = (rx, tx)
+                    rx_rate = 0.0
+                    tx_rate = 0.0
+                    if dt_net > 0 and name in self._prev_net:
+                        prx, ptx = self._prev_net[name]
+                        rx_rate = max(0.0, (rx - prx) / dt_net)
+                        tx_rate = max(0.0, (tx - ptx) / dt_net)
 
-        self._prev_net = next_prev_net
-        self._prev_net_time = now
+                    included = item["up"] and (item["physical"] if network_mode != "all" else True)
+                    ipv4 = self._cached_ips.get(name, "")
+                    if included:
+                        active_names.append(name)
+                        sum_down += rx_rate
+                        sum_up += tx_rate
+                        sum_rx += rx
+                        sum_tx += tx
+                        if not primary_ip and ipv4:
+                            primary_ip = ipv4
+                        if primary_speed is None and item["speedMbps"] is not None:
+                            primary_speed = item["speedMbps"]
+                        if primary_signal is None and item["signalDbm"] is not None:
+                            primary_signal = item["signalDbm"]
+
+                    if det_net and (item["up"] or item["physical"]):
+                        iface_rows.append(
+                            {
+                                "name": name,
+                                "physical": item["physical"],
+                                "up": item["up"],
+                                "included": included,
+                                "ipv4": ipv4,
+                                "speedMbps": item["speedMbps"],
+                                "isWifi": item["isWifi"],
+                                "signalDbm": item["signalDbm"],
+                                "downloadRate": round(rx_rate, 1),
+                                "uploadRate": round(tx_rate, 1),
+                                "totalRxBytes": rx,
+                                "totalTxBytes": tx,
+                            }
+                        )
+                self._cached_active_nics = list(active_names)
+                self._cached_nic_mode = network_mode
+                self._last_nic_topo_scan = now
+
+            self._prev_net = next_prev_net
+            self._prev_net_time = now
 
         net_data: Dict[str, Any] = {
             "iface": "+".join(active_names),
@@ -1282,6 +1406,11 @@ class TelemetryCollector:
 
         # 7. Sensors summary
         temp_values = [float(t["value"]) for t in all_temps]
+        if not temp_values:
+            if cpu_temp is not None:
+                temp_values.append(cpu_temp)
+            if gpu_data["tempC"] is not None:
+                temp_values.append(float(gpu_data["tempC"]))
         max_temp = max(temp_values) if temp_values else None
         primary_temp = cpu_temp if cpu_temp is not None else (
             gpu_data["tempC"] if gpu_data["tempC"] is not None else max_temp
@@ -1299,18 +1428,18 @@ class TelemetryCollector:
             "maxTempC": max_temp,
             "primaryFanRpm": primary_fan_rpm,
             "totalPowerW": total_power_w,
-            "tempCount": len(all_temps),
+            "tempCount": len(all_temps) if det_sens else (1 if primary_temp is not None else 0),
             "fanCount": len(all_fans),
-            "temps": all_temps if detail else [],
-            "fans": all_fans if detail else [],
-            "powers": all_powers if detail else [],
-            "voltages": hwmon["voltages"] if detail else [],
+            "temps": all_temps if det_sens else [],
+            "fans": all_fans if det_sens else [],
+            "powers": all_powers if det_sens else [],
+            "voltages": hwmon["voltages"] if det_sens else [],
         }
 
-        # 8. Top processes (only when detail panel is open)
+        # 8. Top processes (only when CPU or RAM detail tab is open)
         top_cpu: List[Dict[str, Any]] = []
         top_ram: List[Dict[str, Any]] = []
-        if detail and agg:
+        if (det_cpu or det_ram) and agg:
             total_ticks = sum(agg)
             top_cpu, top_ram = self.proc_scanner.sample(total_ticks, ram["totalBytes"], top_n=5)
 
@@ -1328,9 +1457,9 @@ class TelemetryCollector:
             "loadAvg": loadavg,
             "tempC": cpu_temp,
             "uptimeSec": uptime_sec,
-            "topProcesses": top_cpu,
+            "topProcesses": top_cpu if det_cpu else [],
         }
-        ram["topProcesses"] = top_ram
+        ram["topProcesses"] = top_ram if det_ram else []
 
         return {
             "ts": round(time.time(), 3),
@@ -1343,13 +1472,22 @@ class TelemetryCollector:
         }
 
 
-def run_streaming(initial_interval_ms: int, initial_network_mode: str) -> None:
+def run_streaming(
+    initial_interval_ms: int,
+    initial_network_mode: str,
+    initial_modules: Optional[Set[str]] = None,
+) -> None:
     set_pdeathsig()
     collector = TelemetryCollector()
     interval_sec = max(0.5, min(10.0, initial_interval_ms / 1000.0))
     detail = False
+    detail_tab = ""
     network_mode = initial_network_mode
+    enabled_modules: Set[str] = set(initial_modules) if initial_modules else {"cpu", "gpu", "ram", "disk", "net", "sensors"}
     want_cores = False
+    want_disk_io = False
+    want_gpu_temp = False
+    paused = False
     running = True
 
     def handle_sig(_signum: int, _frame: Any) -> None:
@@ -1360,11 +1498,24 @@ def run_streaming(initial_interval_ms: int, initial_network_mode: str) -> None:
     signal.signal(signal.SIGINT, handle_sig)
 
     try:
-        # Prime baseline counters, emit first fast sample after 150ms so even
-        # short previews immediately get non-zero CPU/Net/Disk deltas.
-        collector.sample(detail=False, network_mode=network_mode, want_cores=want_cores)
+        collector.sample(
+            detail=False,
+            network_mode=network_mode,
+            want_cores=want_cores,
+            enabled_modules=enabled_modules,
+            want_disk_io=want_disk_io,
+            want_gpu_temp=want_gpu_temp,
+        )
         time.sleep(0.15)
-        snap = collector.sample(detail=detail, network_mode=network_mode, want_cores=want_cores)
+        snap = collector.sample(
+            detail=detail,
+            network_mode=network_mode,
+            want_cores=want_cores,
+            detail_tab=detail_tab,
+            enabled_modules=enabled_modules,
+            want_disk_io=want_disk_io,
+            want_gpu_temp=want_gpu_temp,
+        )
         sys.stdout.write(json.dumps(snap, separators=(",", ":")) + "\n")
         sys.stdout.flush()
 
@@ -1376,12 +1527,16 @@ def run_streaming(initial_interval_ms: int, initial_network_mode: str) -> None:
             deadline = time.monotonic() + interval_sec
             force_now = False
             while running:
-                rem = deadline - time.monotonic()
-                if rem <= 0:
-                    break
+                if paused and watch_stdin:
+                    timeout: Optional[float] = None
+                else:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    timeout = rem
                 if watch_stdin:
                     try:
-                        rlist, _, _ = select.select([stdin_fd], [], [], rem)
+                        rlist, _, _ = select.select([stdin_fd], [], [], timeout)
                     except (OSError, ValueError):
                         running = False
                         break
@@ -1392,7 +1547,6 @@ def run_streaming(initial_interval_ms: int, initial_network_mode: str) -> None:
                             running = False
                             break
                         if not chunk:
-                            # Parent closed stdin -> clean exit
                             running = False
                             break
                         buf += chunk.decode("utf-8", errors="replace")
@@ -1412,11 +1566,22 @@ def run_streaming(initial_interval_ms: int, initial_network_mode: str) -> None:
                                     interval_sec = max(0.5, min(10.0, float(cmd["intervalMs"]) / 1000.0))
                                 except (TypeError, ValueError):
                                     pass
-                            if "detail" in cmd:
+                            if "detailTab" in cmd and isinstance(cmd["detailTab"], str):
+                                nt = cmd["detailTab"].strip().lower()
+                                if nt != detail_tab and nt not in ("", "settings"):
+                                    force_now = True
+                                detail_tab = nt
+                                detail = nt not in ("", "settings")
+                            elif "detail" in cmd:
                                 new_detail = bool(cmd["detail"])
                                 if new_detail and not detail:
                                     force_now = True
                                 detail = new_detail
+                                detail_tab = ""
+                            if "modules" in cmd and isinstance(cmd["modules"], list):
+                                parsed_mods = {str(m).strip().lower() for m in cmd["modules"]} & {"cpu", "gpu", "ram", "disk", "net", "sensors"}
+                                if parsed_mods:
+                                    enabled_modules = parsed_mods
                             if "networkMode" in cmd and cmd["networkMode"] in ("physical", "all"):
                                 if cmd["networkMode"] != network_mode:
                                     network_mode = cmd["networkMode"]
@@ -1426,16 +1591,35 @@ def run_streaming(initial_interval_ms: int, initial_network_mode: str) -> None:
                                 if new_cores and not want_cores:
                                     force_now = True
                                 want_cores = new_cores
+                            if "wantDiskIo" in cmd:
+                                want_disk_io = bool(cmd["wantDiskIo"])
+                            if "wantGpuTemp" in cmd:
+                                want_gpu_temp = bool(cmd["wantGpuTemp"])
+                            if "paused" in cmd:
+                                new_paused = bool(cmd["paused"])
+                                if not new_paused and paused:
+                                    force_now = True
+                                paused = new_paused
                             if cmd.get("refresh"):
                                 force_now = True
-                        if force_now:
+                        if force_now and not paused:
                             break
                 else:
-                    time.sleep(min(rem, 0.25))
+                    time.sleep(min(timeout or 0.25, 0.25))
 
             if not running:
                 break
-            snap = collector.sample(detail=detail, network_mode=network_mode, want_cores=want_cores)
+            if paused:
+                continue
+            snap = collector.sample(
+                detail=detail,
+                network_mode=network_mode,
+                want_cores=want_cores,
+                detail_tab=detail_tab,
+                enabled_modules=enabled_modules,
+                want_disk_io=want_disk_io,
+                want_gpu_temp=want_gpu_temp,
+            )
             try:
                 sys.stdout.write(json.dumps(snap, separators=(",", ":")) + "\n")
                 sys.stdout.flush()
@@ -1450,21 +1634,29 @@ def main() -> int:
     parser.add_argument("--once", action="store_true", help="Emit a single detail snapshot and exit")
     parser.add_argument("--interval-ms", type=int, default=1000, help="Polling interval in ms")
     parser.add_argument("--network-mode", choices=("physical", "all"), default="physical")
+    parser.add_argument("--modules", default="", help="Comma-separated enabled module ids")
     args = parser.parse_args()
+
+    init_mods: Optional[Set[str]] = None
+    if args.modules:
+        parsed = {m.strip().lower() for m in args.modules.split(",") if m.strip()}
+        valid = parsed & {"cpu", "gpu", "ram", "disk", "net", "sensors"}
+        if valid:
+            init_mods = valid
 
     if args.once:
         collector = TelemetryCollector()
         try:
-            collector.sample(detail=True, network_mode=args.network_mode, want_cores=True)
+            collector.sample(detail=True, network_mode=args.network_mode, want_cores=True, want_disk_io=True, want_gpu_temp=True)
             time.sleep(0.15)
-            snap = collector.sample(detail=True, network_mode=args.network_mode, want_cores=True)
+            snap = collector.sample(detail=True, network_mode=args.network_mode, want_cores=True, want_disk_io=True, want_gpu_temp=True)
             sys.stdout.write(json.dumps(snap, indent=2) + "\n")
             sys.stdout.flush()
         finally:
             collector.close()
         return 0
 
-    run_streaming(args.interval_ms, args.network_mode)
+    run_streaming(args.interval_ms, args.network_mode, init_mods)
     return 0
 
 

@@ -20,7 +20,7 @@
     "aliases": [
       "stats",
       "system-monitor",
-      "network-speed",
+      "network",
       "cpu",
       "gpu",
       "ram",

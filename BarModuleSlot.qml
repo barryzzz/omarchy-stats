@@ -6,8 +6,8 @@ import "Model.js" as Model
 
 // Individual clickable module slot inside the Omarchy status bar.
 // Implements the full Bar.qml clickTarget contract (registerClickTarget,
-// triggerPress, heldButtons, tooltipHovered) so clicks, hover tooltips, and
-// bar drag-to-reorder all behave natively.
+// triggerPress, heldButtons, tooltipHovered) while lazily instantiating ONLY
+// the active chart/style component and formatting tooltips strictly on hover.
 Item {
   id: root
 
@@ -35,7 +35,13 @@ Item {
   readonly property color baseForeground: bar ? bar.barForeground : Commons.Color.foreground
   readonly property bool tooltipHovered: visible && interactive && !concealed && mouseArea.containsMouse
 
-  // Alert tinting (optional via config.colorAlerts)
+  readonly property var cpuData: (snapshot && snapshot.cpu) || ({})
+  readonly property var gpuData: (snapshot && snapshot.gpu) || ({})
+  readonly property var ramData: (snapshot && snapshot.ram) || ({})
+  readonly property var diskData: (snapshot && snapshot.disk) || ({})
+  readonly property var netData: (snapshot && snapshot.net) || ({})
+  readonly property var sensorsData: (snapshot && snapshot.sensors) || ({})
+
   readonly property string alertLevel: {
     if (!config || !config.colorAlerts) return "normal"
     if (modId === "cpu") return Model.alertLevelForPct(cpuData.usagePct)
@@ -50,23 +56,7 @@ Item {
     ? Commons.Color.urgent
     : (alertLevel === "warning" ? Commons.Color.warning : baseForeground)
 
-  readonly property var cpuData: (snapshot && snapshot.cpu) || ({})
-  readonly property var gpuData: (snapshot && snapshot.gpu) || ({})
-  readonly property var ramData: (snapshot && snapshot.ram) || ({})
-  readonly property var diskData: (snapshot && snapshot.disk) || ({})
-  readonly property var netData: (snapshot && snapshot.net) || ({})
-  readonly property var sensorsData: (snapshot && snapshot.sensors) || ({})
-
   readonly property string iconGlyph: Model.MODULE_ICONS[modId] || ""
-  readonly property string shortPrefix: {
-    if (modId === "cpu") return "CPU"
-    if (modId === "gpu") return "GPU"
-    if (modId === "ram") return "RAM"
-    if (modId === "disk") return "DSK"
-    if (modId === "net") return "NET"
-    if (modId === "sensors") return "TMP"
-    return modId.toUpperCase()
-  }
 
   readonly property string primaryValueText: {
     var tempUnit = config ? config.tempUnit : "C"
@@ -85,6 +75,7 @@ Item {
   }
 
   readonly property string stackTopText: {
+    if (!isStackedMode) return ""
     var tempUnit = config ? config.tempUnit : "C"
     var useBits = config ? config.networkBits === true : false
     if (modId === "net") return "↓ " + Model.formatRateCompact(netData.downloadRate || 0, useBits)
@@ -99,6 +90,7 @@ Item {
   }
 
   readonly property string stackBottomText: {
+    if (!isStackedMode) return ""
     var tempUnit = config ? config.tempUnit : "C"
     var useBits = config ? config.networkBits === true : false
     if (modId === "net") return "↑ " + Model.formatRateCompact(netData.uploadRate || 0, useBits)
@@ -130,7 +122,8 @@ Item {
   )
   readonly property bool isMiniTextMode: !vertical && !isStackedMode && !isLineMode && !isBarMode
 
-  readonly property string tooltipText: {
+  // Built on-demand only while hovered (zero idle string/regex churn per tick).
+  function buildTooltipText() {
     var tempUnit = config ? config.tempUnit : "C"
     var useBits = config ? config.networkBits === true : false
     var raw = ""
@@ -162,6 +155,12 @@ Item {
     return Model.sanitizeTooltip(raw)
   }
 
+  onSnapshotChanged: {
+    if (mouseArea.containsMouse && root.bar) {
+      root.bar.showTooltip(root, root.buildTooltipText())
+    }
+  }
+
   function triggerPress(buttonCode) {
     if (root.bar) root.bar.hideTooltip(root)
     root.pressed(buttonCode)
@@ -191,9 +190,10 @@ Item {
 
   readonly property real horizontalPad: Style.space(5)
   implicitWidth: vertical ? barSize : Math.max(Style.space(28), contentBox.implicitWidth + horizontalPad * 2)
-  implicitHeight: vertical ? Math.max(Style.space(26), verticalBox.implicitHeight + Style.space(4)) : barSize
+  implicitHeight: vertical
+    ? Math.max(Style.space(26), (verticalLoader.item ? verticalLoader.item.implicitHeight : Style.space(22)) + Style.space(4))
+    : barSize
 
-  // Subtle pill highlight on hover or while this module's popup tab is open.
   Rectangle {
     anchors.fill: parent
     anchors.topMargin: root.vertical ? 1 : Style.space(2)
@@ -208,7 +208,7 @@ Item {
         : "transparent")
   }
 
-  // Horizontal bar content
+  // Horizontal bar content — only the active style's Loader is instantiated
   Row {
     id: contentBox
     visible: !root.vertical
@@ -216,7 +216,6 @@ Item {
     spacing: Style.space(4)
     scale: root.pressScale
 
-    // Module icon/label prefix
     Text {
       visible: root.config && root.config.showLabels !== false && !root.isStackedMode
       anchors.verticalCenter: parent.verticalCenter
@@ -229,7 +228,6 @@ Item {
       renderType: Text.NativeRendering
     }
 
-    // Style: Mini text readout
     Text {
       visible: root.isMiniTextMode
       anchors.verticalCenter: parent.verticalCenter
@@ -241,32 +239,37 @@ Item {
       renderType: Text.NativeRendering
     }
 
-    // Style: Sparkline chart (+ compact readout)
-    LineChart {
-      visible: root.isLineMode
+    Loader {
+      id: lineLoader
+      active: root.isLineMode
+      visible: active
       anchors.verticalCenter: parent.verticalCenter
-      compact: true
-      width: root.modId === "net" ? Style.space(30) : Style.space(26)
-      height: Math.max(12, Math.min(Style.space(14), root.barSize - 10))
-      autoScale: root.modId === "net"
-      minScale: 4096
-      maxValue: 100
-      lineColor: root.accentTint
-      secondaryColor: Commons.Color.accent
-      frameColor: root.baseForeground
-      values: {
-        if (!root.history) return []
-        if (root.modId === "cpu") return root.history.cpu || []
-        if (root.modId === "gpu") return root.history.gpu || []
-        if (root.modId === "ram") return root.history.ram || []
-        if (root.modId === "net") return root.history.netDown || []
-        return []
-      }
-      secondaryValues: {
-        if (!root.history) return []
-        if (root.modId === "cpu") return root.history.cpuSystem || []
-        if (root.modId === "net") return root.history.netUp || []
-        return []
+      sourceComponent: Component {
+        LineChart {
+          compact: true
+          width: root.modId === "net" ? Style.space(30) : Style.space(26)
+          height: Math.max(12, Math.min(Style.space(14), root.barSize - 10))
+          autoScale: root.modId === "net"
+          minScale: 4096
+          maxValue: 100
+          lineColor: root.accentTint
+          secondaryColor: Commons.Color.accent
+          frameColor: root.baseForeground
+          values: {
+            if (!root.history) return []
+            if (root.modId === "cpu") return root.history.cpu || []
+            if (root.modId === "gpu") return root.history.gpu || []
+            if (root.modId === "ram") return root.history.ram || []
+            if (root.modId === "net") return root.history.netDown || []
+            return []
+          }
+          secondaryValues: {
+            if (!root.history) return []
+            if (root.modId === "cpu") return root.history.cpuSystem || []
+            if (root.modId === "net") return root.history.netUp || []
+            return []
+          }
+        }
       }
     }
 
@@ -281,24 +284,29 @@ Item {
       renderType: Text.NativeRendering
     }
 
-    // Style: Vertical bar gauge or multi-core equalizer
-    BarMeter {
-      visible: root.isBarMode
+    Loader {
+      id: barLoader
+      active: root.isBarMode
+      visible: active
       anchors.verticalCenter: parent.verticalCenter
-      compact: true
-      height: Math.max(12, Math.min(Style.space(14), root.barSize - 10))
-      fillColor: root.accentTint
-      frameColor: root.baseForeground
-      values: {
-        if (root.modId === "cpu" && root.widgetStyle === "cores") {
-          var pc = root.cpuData.perCore
-          return (pc && pc.length > 0) ? pc : [root.cpuData.usagePct || 0]
+      sourceComponent: Component {
+        BarMeter {
+          compact: true
+          height: Math.max(12, Math.min(Style.space(14), root.barSize - 10))
+          fillColor: root.accentTint
+          frameColor: root.baseForeground
+          values: {
+            if (root.modId === "cpu" && root.widgetStyle === "cores") {
+              var pc = root.cpuData.perCore
+              return (pc && pc.length > 0) ? pc : [root.cpuData.usagePct || 0]
+            }
+            if (root.modId === "cpu") return [root.cpuData.usagePct || 0]
+            if (root.modId === "gpu") return [root.gpuData.usagePct || 0]
+            if (root.modId === "ram") return [root.ramData.usedPct || 0]
+            if (root.modId === "disk") return [root.diskData.usedPct || 0]
+            return [0]
+          }
         }
-        if (root.modId === "cpu") return [root.cpuData.usagePct || 0]
-        if (root.modId === "gpu") return [root.gpuData.usagePct || 0]
-        if (root.modId === "ram") return [root.ramData.usedPct || 0]
-        if (root.modId === "disk") return [root.diskData.usedPct || 0]
-        return [0]
       }
     }
 
@@ -313,67 +321,77 @@ Item {
       renderType: Text.NativeRendering
     }
 
-    // Style: Stacked two-line micro readout (classic exelban/stats Network/Disk/Sensors)
-    Column {
-      visible: root.isStackedMode
+    Loader {
+      id: stackLoader
+      active: root.isStackedMode
+      visible: active
       anchors.verticalCenter: parent.verticalCenter
-      spacing: -1
+      sourceComponent: Component {
+        Column {
+          spacing: -1
 
-      Text {
-        textFormat: Text.PlainText
-        text: root.stackTopText
-        color: root.accentTint
-        font.family: root.fontFamily
-        font.pixelSize: Math.max(8, Math.round(Style.font.caption * 0.85))
-        lineHeight: 0.95
-        renderType: Text.NativeRendering
-      }
+          Text {
+            textFormat: Text.PlainText
+            text: root.stackTopText
+            color: root.accentTint
+            font.family: root.fontFamily
+            font.pixelSize: Math.max(8, Math.round(Style.font.caption * 0.85))
+            lineHeight: 0.95
+            renderType: Text.NativeRendering
+          }
 
-      Text {
-        textFormat: Text.PlainText
-        text: root.stackBottomText
-        color: root.baseForeground
-        opacity: 0.82
-        font.family: root.fontFamily
-        font.pixelSize: Math.max(8, Math.round(Style.font.caption * 0.85))
-        lineHeight: 0.95
-        renderType: Text.NativeRendering
+          Text {
+            textFormat: Text.PlainText
+            text: root.stackBottomText
+            color: root.baseForeground
+            opacity: 0.82
+            font.family: root.fontFamily
+            font.pixelSize: Math.max(8, Math.round(Style.font.caption * 0.85))
+            lineHeight: 0.95
+            renderType: Text.NativeRendering
+          }
+        }
       }
     }
   }
 
-  // Vertical bar fallback (icon + compact number stacked)
-  Column {
-    id: verticalBox
-    visible: root.vertical
+  // Vertical bar fallback (only instantiated on vertical bars)
+  Loader {
+    id: verticalLoader
+    active: root.vertical
+    visible: active
     anchors.centerIn: parent
-    spacing: 1
-    scale: root.pressScale
+    sourceComponent: Component {
+      Column {
+        spacing: 1
+        scale: root.pressScale
 
-    Text {
-      anchors.horizontalCenter: parent.horizontalCenter
-      textFormat: Text.PlainText
-      text: root.iconGlyph
-      color: root.baseForeground
-      opacity: 0.8
-      font.family: root.fontFamily
-      font.pixelSize: Style.font.caption
-      renderType: Text.NativeRendering
-    }
-
-    Text {
-      anchors.horizontalCenter: parent.horizontalCenter
-      textFormat: Text.PlainText
-      text: {
-        if (root.modId === "net") {
-          return Model.formatBytesCompact(Math.max(root.netData.downloadRate || 0, root.netData.uploadRate || 0))
+        Text {
+          anchors.horizontalCenter: parent.horizontalCenter
+          textFormat: Text.PlainText
+          text: root.iconGlyph
+          color: root.baseForeground
+          opacity: 0.8
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          renderType: Text.NativeRendering
         }
-        return root.primaryValueText
+
+        Text {
+          anchors.horizontalCenter: parent.horizontalCenter
+          textFormat: Text.PlainText
+          text: {
+            if (root.modId === "net") {
+              return Model.formatBytesCompact(Math.max(root.netData.downloadRate || 0, root.netData.uploadRate || 0))
+            }
+            return root.primaryValueText
+          }
+          color: root.accentTint
+          font.family: root.fontFamily
+          font.pixelSize: Math.max(8, Style.font.caption - 2)
+          renderType: Text.NativeRendering
+        }
       }
-      color: root.accentTint
-      font.family: root.fontFamily
-      font.pixelSize: Math.max(8, Style.font.caption - 2)
-      renderType: Text.NativeRendering
     }
   }
 
@@ -384,7 +402,7 @@ Item {
     enabled: root.interactive
     hoverEnabled: true
     cursorShape: Qt.PointingHandCursor
-    onEntered: if (root.bar) root.bar.showTooltip(root, root.tooltipText)
+    onEntered: if (root.bar) root.bar.showTooltip(root, root.buildTooltipText())
     onExited: if (root.bar) root.bar.hideTooltip(root)
     onClicked: function(mouse) { root.triggerPress(mouse.button) }
   }

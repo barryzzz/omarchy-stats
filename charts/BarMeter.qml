@@ -2,13 +2,11 @@ import QtQuick
 import qs.Commons
 import qs.Commons as Commons
 
-// Vertical bar gauge (single metric or multi-core equalizer) for the status bar.
-Item {
+// Vertical bar gauge (single metric or multi-core equalizer) rendered purely
+// with Scene Graph Rectangles: zero Canvas threads, zero FBOs, single GPU batch.
+Rectangle {
   id: root
 
-  // Array of percentages 0..100. Length 1 draws a single bordered vertical bar;
-  // length > 1 draws an equalizer of thin vertical bars (bucketing high core
-  // counts so each column stays crisp at bar height).
   property var values: [0]
   property color fillColor: Commons.Color.foreground
   property color frameColor: Commons.Color.foreground
@@ -18,7 +16,7 @@ Item {
   readonly property var bucketedValues: {
     var src = Array.isArray(values) && values.length > 0 ? values : [0]
     if (src.length <= maxColumns) return src
-    var out = []
+    var out = new Array(maxColumns)
     var step = src.length / maxColumns
     for (var i = 0; i < maxColumns; i++) {
       var start = Math.floor(i * step)
@@ -29,58 +27,48 @@ Item {
         sum += Number(src[j]) || 0
         count++
       }
-      out.push(count > 0 ? sum / count : 0)
+      out[i] = count > 0 ? sum / count : 0
     }
     return out
   }
 
   readonly property bool multi: bucketedValues.length > 1
+  readonly property int colCount: Math.max(1, bucketedValues.length)
+  readonly property real innerW: Math.max(1, width - 4)
+  readonly property real innerH: Math.max(1, height - 4)
+  readonly property real colGap: multi ? 1 : 0
+  readonly property real colW: Math.max(1, (innerW - colGap * (colCount - 1)) / colCount)
 
   implicitWidth: multi
-    ? Math.max(Style.space(18), bucketedValues.length * 3 + 2)
+    ? Math.max(Style.space(18), colCount * 3 + 2)
     : Style.space(7)
   implicitHeight: compact ? Style.space(14) : Style.space(48)
 
-  onBucketedValuesChanged: canvas.requestPaint()
-  onFillColorChanged: canvas.requestPaint()
-  onFrameColorChanged: canvas.requestPaint()
-  onWidthChanged: canvas.requestPaint()
-  onHeightChanged: canvas.requestPaint()
-  onVisibleChanged: if (visible) canvas.requestPaint()
+  color: "transparent"
+  border.width: 1
+  border.color: Qt.rgba(frameColor.r, frameColor.g, frameColor.b, 0.32)
 
-  Canvas {
-    id: canvas
+  Row {
     anchors.fill: parent
-    renderStrategy: Canvas.Threaded
-    onPaint: {
-      var ctx = getContext("2d")
-      var w = width
-      var h = height
-      ctx.reset()
-      if (w <= 2 || h <= 2) return
+    anchors.margins: 2
+    spacing: root.colGap
 
-      ctx.strokeStyle = Qt.rgba(root.frameColor.r, root.frameColor.g, root.frameColor.b, 0.32)
-      ctx.lineWidth = 1
-      ctx.strokeRect(0.5, 0.5, w - 1, h - 1)
+    Repeater {
+      model: root.colCount
 
-      var vals = root.bucketedValues
-      var n = vals.length
-      if (n <= 0) return
+      delegate: Item {
+        required property int index
+        readonly property real pct: Math.max(0, Math.min(100, Number(root.bucketedValues[index]) || 0))
+        width: root.colW
+        height: root.innerH
 
-      var innerX = 1.5
-      var innerY = 1.5
-      var innerW = Math.max(1, w - 3)
-      var innerH = Math.max(1, h - 3)
-      var gap = n > 1 ? 1 : 0
-      var barW = Math.max(1, (innerW - gap * (n - 1)) / n)
-
-      ctx.fillStyle = root.fillColor
-      for (var i = 0; i < n; i++) {
-        var pct = Math.max(0, Math.min(100, Number(vals[i]) || 0))
-        var bh = pct > 0 ? Math.max(1, (pct / 100) * innerH) : 0
-        var bx = innerX + i * (barW + gap)
-        var by = innerY + (innerH - bh)
-        if (bh > 0) ctx.fillRect(bx, by, barW, bh)
+        Rectangle {
+          anchors.left: parent.left
+          anchors.right: parent.right
+          anchors.bottom: parent.bottom
+          height: parent.pct > 0 ? Math.max(1, Math.round((parent.pct / 100) * parent.height)) : 0
+          color: root.fillColor
+        }
       }
     }
   }

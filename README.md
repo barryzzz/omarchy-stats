@@ -4,8 +4,6 @@ A native Linux system monitor for the [Omarchy](https://omarchy.org/) status bar
 
 ![Stats for Omarchy Preview](preview.png)
 
-> Evolved from `omarchy-network-speed` (v0.1) into **Stats** (`omarchy-stats` / `io.github.barryzzz.stats`) in v1.0.0 as a full multi-module hardware monitor for the Omarchy Quattro bar.
-
 Monitors **CPU, GPU, RAM, Disk, Network, and Sensors/Fans** directly in the Omarchy Quattro bar with customizable mini visualizations (line charts, bar gauges, multi-core equalizers, stacked speed readouts) and rich detail + settings panels.
 
 ## Bar Widget Styles
@@ -41,25 +39,13 @@ Left-click any bar module to open its dedicated dashboard (with live history cha
 - **Built-in visual settings + `shell.json` compatibility**:
   - Toggle and reorder modules, change per-module styles, tune refresh interval (`0.5s`–`5s`), `°C`/`°F`, `B/s`/`b/s`, NIC scope, color alerts, and bar icons directly inside the panel (persisted to `~/.config/omarchy/stats.json`).
   - Also exposes a full `barWidget.schema` so inline overrides in `~/.config/omarchy/shell.json` work seamlessly, and supports `allowMultiple: true` if you want separate module groups in different bar sections.
-- **Native Omarchy shell craft**:
-  - Follows live Omarchy themes, transparent bar contrast, horizontal & vertical bars, shell motion (`Style.duration`), and live i18n (`en`, `zh-CN`).
-  - Zero per-tick subprocess storms: one persistent Python 3 collector reads Linux `/proc`, `/sys`, and NVML directly and exits automatically when the shell stops (`PR_SET_PDEATHSIG`).
+- **Ultra-low CPU & memory overhead**:
+  - Native C11 telemetry engine (`collector.c`, auto-compiled once into `~/.cache/omarchy/`, with automatic fallback to `collector.py`) using kept-open file descriptors (`pread()`), active-tab detail filtering, zero NVMe SMART wakeups while closed, and automatic zero-CPU pause when fullscreen, hidden, or screen-locked.
+  - Pure GPU Scene Graph charts (`QtQuick.Shapes` + `Rectangle`, zero `Canvas` render threads or backing FBOs), lazy bar-style loaders, hover-only tooltips, and a single active-view panel loader.
 
 ## Install
 
 ```sh
-omarchy plugin add https://github.com/barryzzz/omarchy-stats.git --enable
-omarchy bar put io.github.barryzzz.stats --section right
-```
-
-### Upgrading from `omarchy-network-speed` (v0.1)
-
-Remove the previous single-purpose plugin first (check `omarchy plugin list` if your installed ID was `io.github.lishoulin.network-speed` or `io.github.barryzzz.network-speed`), then install `io.github.barryzzz.stats`:
-
-```sh
-omarchy plugin remove io.github.barryzzz.network-speed --yes
-# (or: omarchy plugin remove io.github.lishoulin.network-speed --yes)
-
 omarchy plugin add https://github.com/barryzzz/omarchy-stats.git --enable
 omarchy bar put io.github.barryzzz.stats --section right
 ```

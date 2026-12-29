@@ -3,13 +3,11 @@ import Quickshell
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
-import "views"
 import "Model.js" as Model
 
 // Detail dashboard + Settings panel for Stats for Omarchy.
-// Opens anchored to the clicked bar module; supports keyboard tab switching
-// (h/l, Left/Right, 1-6, s for settings, r to refresh, Esc to close, Tab to
-// switch adjacent Omarchy bar panels).
+// Uses a single active-only Loader so zero views exist in memory while closed
+// and only the selected tab's bindings run while open.
 Panel {
   id: root
   moduleName: "io.github.barryzzz.stats"
@@ -42,6 +40,17 @@ Panel {
     directory: Qt.resolvedUrl("i18n")
   }
 
+  function viewUrlFor(tabId) {
+    if (tabId === "cpu") return Qt.resolvedUrl("views/CpuView.qml")
+    if (tabId === "gpu") return Qt.resolvedUrl("views/GpuView.qml")
+    if (tabId === "ram") return Qt.resolvedUrl("views/RamView.qml")
+    if (tabId === "disk") return Qt.resolvedUrl("views/DiskView.qml")
+    if (tabId === "net") return Qt.resolvedUrl("views/NetworkView.qml")
+    if (tabId === "sensors") return Qt.resolvedUrl("views/SensorsView.qml")
+    if (tabId === "settings") return Qt.resolvedUrl("views/SettingsView.qml")
+    return Qt.resolvedUrl("views/CpuView.qml")
+  }
+
   function setTab(tabId) {
     if (host) host.activeTab = tabId
     bodyFlick.contentY = 0
@@ -64,7 +73,7 @@ Panel {
 
   KeyboardPanel {
     id: panel
-    anchorItem: root.anchorItem
+    anchorItem: (root.host && root.host.panelAnchor) ? root.host.panelAnchor : root.anchorItem
     owner: root.hostWidget || root
     bar: root.bar
     open: root.opened
@@ -179,125 +188,79 @@ Panel {
 
         PanelSeparator { foreground: root.contentForeground }
 
-        // Scrollable detail view area (clamped so large sensor/settings lists
-        // stay comfortably on screen while compact tabs fit tightly).
+        // Single lazy-loaded active view (0 views in RAM when closed)
         Flickable {
           id: bodyFlick
           width: parent.width
           readonly property real maxBodyHeight: Style.space(480)
-          implicitHeight: Math.min(maxBodyHeight, Math.max(Style.space(80), viewContainer.implicitHeight))
+          readonly property real loadedH: viewLoader.item ? viewLoader.item.implicitHeight : Style.space(80)
+          implicitHeight: Math.min(maxBodyHeight, Math.max(Style.space(80), loadedH))
           height: implicitHeight
           contentWidth: width
-          contentHeight: viewContainer.implicitHeight
+          contentHeight: loadedH
           clip: true
           boundsBehavior: Flickable.StopAtBounds
           interactive: contentHeight > height
 
-          Item {
-            id: viewContainer
+          Loader {
+            id: viewLoader
+            active: root.opened || panel.visible
             width: bodyFlick.width
-            implicitHeight: {
-              if (cpuView.visible) return cpuView.implicitHeight
-              if (gpuView.visible) return gpuView.implicitHeight
-              if (ramView.visible) return ramView.implicitHeight
-              if (diskView.visible) return diskView.implicitHeight
-              if (netView.visible) return netView.implicitHeight
-              if (sensorsView.visible) return sensorsView.implicitHeight
-              if (settingsView.visible) return settingsView.implicitHeight
-              return Style.space(80)
-            }
-            height: implicitHeight
+            source: active ? root.viewUrlFor(root.activeTab) : ""
+          }
 
-            CpuView {
-              id: cpuView
-              visible: root.activeTab === "cpu"
-              width: parent.width
-              snapshot: root.snapshot
-              history: root.history
-              config: root.config
-              strings: strings
-              foreground: root.contentForeground
-              fontFamily: root.fontFamily
-            }
+          Binding {
+            target: viewLoader.item
+            property: "snapshot"
+            value: root.snapshot
+            when: viewLoader.item !== null && ("snapshot" in viewLoader.item)
+          }
+          Binding {
+            target: viewLoader.item
+            property: "history"
+            value: root.history
+            when: viewLoader.item !== null && ("history" in viewLoader.item)
+          }
+          Binding {
+            target: viewLoader.item
+            property: "config"
+            value: root.config
+            when: viewLoader.item !== null && ("config" in viewLoader.item)
+          }
+          Binding {
+            target: viewLoader.item
+            property: "shellSettings"
+            value: root.shellSettings
+            when: viewLoader.item !== null && ("shellSettings" in viewLoader.item)
+          }
+          Binding {
+            target: viewLoader.item
+            property: "strings"
+            value: strings
+            when: viewLoader.item !== null && ("strings" in viewLoader.item)
+          }
+          Binding {
+            target: viewLoader.item
+            property: "foreground"
+            value: root.contentForeground
+            when: viewLoader.item !== null && ("foreground" in viewLoader.item)
+          }
+          Binding {
+            target: viewLoader.item
+            property: "fontFamily"
+            value: root.fontFamily
+            when: viewLoader.item !== null && ("fontFamily" in viewLoader.item)
+          }
 
-            GpuView {
-              id: gpuView
-              visible: root.activeTab === "gpu"
-              width: parent.width
-              snapshot: root.snapshot
-              history: root.history
-              config: root.config
-              strings: strings
-              foreground: root.contentForeground
-              fontFamily: root.fontFamily
-            }
-
-            RamView {
-              id: ramView
-              visible: root.activeTab === "ram"
-              width: parent.width
-              snapshot: root.snapshot
-              history: root.history
-              config: root.config
-              strings: strings
-              foreground: root.contentForeground
-              fontFamily: root.fontFamily
-            }
-
-            DiskView {
-              id: diskView
-              visible: root.activeTab === "disk"
-              width: parent.width
-              snapshot: root.snapshot
-              history: root.history
-              config: root.config
-              strings: strings
-              foreground: root.contentForeground
-              fontFamily: root.fontFamily
-            }
-
-            NetworkView {
-              id: netView
-              visible: root.activeTab === "net"
-              width: parent.width
-              snapshot: root.snapshot
-              history: root.history
-              config: root.config
-              strings: strings
-              foreground: root.contentForeground
-              fontFamily: root.fontFamily
-              onToggleNetworkMode: function(mode) {
-                if (root.host) root.host.setOption("networkMode", mode)
-              }
-            }
-
-            SensorsView {
-              id: sensorsView
-              visible: root.activeTab === "sensors"
-              width: parent.width
-              snapshot: root.snapshot
-              history: root.history
-              config: root.config
-              strings: strings
-              foreground: root.contentForeground
-              fontFamily: root.fontFamily
-            }
-
-            SettingsView {
-              id: settingsView
-              visible: root.activeTab === "settings"
-              width: parent.width
-              config: root.config
-              shellSettings: root.shellSettings
-              strings: strings
-              foreground: root.contentForeground
-              fontFamily: root.fontFamily
-              onToggleModule: function(modId) { if (root.host) root.host.toggleModuleEnabled(modId) }
-              onMoveModule: function(modId, delta) { if (root.host) root.host.moveModuleOrder(modId, delta) }
-              onStyleChanged: function(modId, styleName) { if (root.host) root.host.setModuleStyle(modId, styleName) }
-              onOptionChanged: function(key, val) { if (root.host) root.host.setOption(key, val) }
-              onResetDefaults: if (root.host) root.host.resetConfigDefaults()
-            }
+          Connections {
+            target: viewLoader.item
+            ignoreUnknownSignals: true
+            function onToggleNetworkMode(mode) { if (root.host) root.host.setOption("networkMode", mode) }
+            function onToggleModule(modId) { if (root.host) root.host.toggleModuleEnabled(modId) }
+            function onMoveModule(modId, delta) { if (root.host) root.host.moveModuleOrder(modId, delta) }
+            function onStyleChanged(modId, styleName) { if (root.host) root.host.setModuleStyle(modId, styleName) }
+            function onOptionChanged(key, val) { if (root.host) root.host.setOption(key, val) }
+            function onResetDefaults() { if (root.host) root.host.resetConfigDefaults() }
           }
         }
       }

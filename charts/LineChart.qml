@@ -1,9 +1,11 @@
 import QtQuick
+import QtQuick.Shapes
 import qs.Commons
 import qs.Commons as Commons
 
-// Lightweight Canvas sparkline / area history chart used both inside the bar
-// (compact sparklines) and inside the detail panel (full-width history charts).
+// GPU Scene Graph sparkline / area history chart built on QtQuick.Shapes
+// (PathPolyline) instead of Canvas: zero Canvas render threads, zero QImage
+// backing buffers, and zero CPU software rasterization.
 Item {
   id: root
 
@@ -24,6 +26,11 @@ Item {
   property string peakLabel: ""
   property string fontFamily: Style.font.family
 
+  readonly property real pad: compact ? 1.5 : 2.0
+  readonly property real plotW: Math.max(0, width - pad * 2)
+  readonly property real plotH: Math.max(0, height - pad * 2)
+  readonly property bool canDraw: visible && plotW > 1 && plotH > 1
+
   readonly property real resolvedMax: {
     if (!autoScale) return Math.max(1, maxValue)
     var peak = minScale
@@ -43,96 +50,108 @@ Item {
     return peak * 1.1
   }
 
+  function buildLinePoints(arr) {
+    if (!canDraw || !arr || arr.length < 2) return []
+    var n = arr.length
+    var step = plotW / Math.max(1, n - 1)
+    var cap = resolvedMax
+    var pts = new Array(n)
+    for (var i = 0; i < n; i++) {
+      var raw = Number(arr[i]) || 0
+      var norm = Math.max(0, Math.min(1, raw / cap))
+      pts[i] = Qt.point(pad + i * step, pad + plotH - norm * plotH)
+    }
+    return pts
+  }
+
+  function buildAreaPoints(linePts) {
+    if (!fillArea || !linePts || linePts.length < 2) return []
+    var n = linePts.length
+    var out = new Array(n + 2)
+    var baseY = pad + plotH
+    out[0] = Qt.point(linePts[0].x, baseY)
+    for (var i = 0; i < n; i++) out[i + 1] = linePts[i]
+    out[n + 1] = Qt.point(linePts[n - 1].x, baseY)
+    return out
+  }
+
+  readonly property var primaryLine: buildLinePoints(values)
+  readonly property var primaryArea: buildAreaPoints(primaryLine)
+  readonly property var secondaryLine: buildLinePoints(secondaryValues)
+  readonly property var secondaryArea: buildAreaPoints(secondaryLine)
+
   implicitWidth: compact ? Style.space(28) : Style.space(300)
   implicitHeight: compact ? Style.space(14) : Style.space(76)
 
-  onValuesChanged: canvas.requestPaint()
-  onSecondaryValuesChanged: canvas.requestPaint()
-  onLineColorChanged: canvas.requestPaint()
-  onSecondaryColorChanged: canvas.requestPaint()
-  onWidthChanged: canvas.requestPaint()
-  onHeightChanged: canvas.requestPaint()
-  onVisibleChanged: if (visible) canvas.requestPaint()
-
-  Canvas {
-    id: canvas
+  // Background + border + subtle gridlines (batched GPU Rectangles)
+  Rectangle {
     anchors.fill: parent
-    renderStrategy: Canvas.Threaded
-    onPaint: {
-      var ctx = getContext("2d")
-      var w = width
-      var h = height
-      ctx.reset()
-      if (w <= 2 || h <= 2) return
+    visible: root.showBorder || root.showGrid
+    color: root.showGrid
+      ? Qt.rgba(root.frameColor.r, root.frameColor.g, root.frameColor.b, 0.04)
+      : "transparent"
+    border.width: 1
+    border.color: root.showGrid
+      ? Qt.rgba(root.gridColor.r, root.gridColor.g, root.gridColor.b, 0.2)
+      : Qt.rgba(root.frameColor.r, root.frameColor.g, root.frameColor.b, 0.28)
 
-      var pad = root.compact ? 1 : 2
-      var plotW = w - pad * 2
-      var plotH = h - pad * 2
-      if (plotW <= 1 || plotH <= 1) return
-
-      if (root.showBorder) {
-        ctx.strokeStyle = Qt.rgba(root.frameColor.r, root.frameColor.g, root.frameColor.b, 0.28)
-        ctx.lineWidth = 1
-        ctx.strokeRect(0.5, 0.5, w - 1, h - 1)
+    Repeater {
+      model: root.showGrid ? 3 : 0
+      delegate: Rectangle {
+        required property int index
+        x: root.pad
+        y: Math.round(root.pad + (root.plotH * (index + 1)) / 4)
+        width: root.plotW
+        height: 1
+        color: Qt.rgba(root.gridColor.r, root.gridColor.g, root.gridColor.b, 0.12)
       }
+    }
+  }
 
-      if (root.showGrid) {
-        ctx.fillStyle = Qt.rgba(root.frameColor.r, root.frameColor.g, root.frameColor.b, 0.04)
-        ctx.fillRect(0, 0, w, h)
-        ctx.strokeStyle = Qt.rgba(root.gridColor.r, root.gridColor.g, root.gridColor.b, 0.12)
-        ctx.lineWidth = 1
-        for (var g = 1; g <= 3; g++) {
-          var gy = Math.round(pad + (plotH * g) / 4) + 0.5
-          ctx.beginPath()
-          ctx.moveTo(pad, gy)
-          ctx.lineTo(w - pad, gy)
-          ctx.stroke()
-        }
-        ctx.strokeStyle = Qt.rgba(root.gridColor.r, root.gridColor.g, root.gridColor.b, 0.2)
-        ctx.strokeRect(0.5, 0.5, w - 1, h - 1)
-      }
+  // GPU-accelerated vector series
+  Shape {
+    anchors.fill: parent
+    visible: root.canDraw && (root.primaryLine.length >= 2 || root.secondaryLine.length >= 2)
+    layer.enabled: false
 
-      var cap = root.resolvedMax
+    // Primary fill
+    ShapePath {
+      strokeWidth: 0
+      strokeColor: "transparent"
+      fillColor: root.primaryArea.length >= 4
+        ? Qt.rgba(root.lineColor.r, root.lineColor.g, root.lineColor.b, root.compact ? 0.22 : 0.18)
+        : "transparent"
+      PathPolyline { path: root.primaryArea }
+    }
 
-      function drawSeries(arr, color, fillAlpha, strokeAlpha) {
-        if (!arr || arr.length < 2) return
-        var n = arr.length
-        var step = plotW / Math.max(1, n - 1)
-        ctx.beginPath()
-        for (var i = 0; i < n; i++) {
-          var raw = Number(arr[i]) || 0
-          var norm = Math.max(0, Math.min(1, raw / cap))
-          var x = pad + i * step
-          var y = pad + plotH - norm * plotH
-          if (i === 0) ctx.moveTo(x, y)
-          else ctx.lineTo(x, y)
-        }
-        if (root.fillArea && fillAlpha > 0) {
-          ctx.lineTo(pad + (n - 1) * step, pad + plotH)
-          ctx.lineTo(pad, pad + plotH)
-          ctx.closePath()
-          ctx.fillStyle = Qt.rgba(color.r, color.g, color.b, fillAlpha)
-          ctx.fill()
+    // Secondary fill
+    ShapePath {
+      strokeWidth: 0
+      strokeColor: "transparent"
+      fillColor: root.secondaryArea.length >= 4
+        ? Qt.rgba(root.secondaryColor.r, root.secondaryColor.g, root.secondaryColor.b, root.compact ? 0.16 : 0.14)
+        : "transparent"
+      PathPolyline { path: root.secondaryArea }
+    }
 
-          ctx.beginPath()
-          for (var j = 0; j < n; j++) {
-            var raw2 = Number(arr[j]) || 0
-            var norm2 = Math.max(0, Math.min(1, raw2 / cap))
-            var x2 = pad + j * step
-            var y2 = pad + plotH - norm2 * plotH
-            if (j === 0) ctx.moveTo(x2, y2)
-            else ctx.lineTo(x2, y2)
-          }
-        }
-        ctx.strokeStyle = Qt.rgba(color.r, color.g, color.b, strokeAlpha)
-        ctx.lineWidth = root.lineWidth
-        ctx.lineJoin = "round"
-        ctx.lineCap = "round"
-        ctx.stroke()
-      }
+    // Primary stroke
+    ShapePath {
+      strokeWidth: root.primaryLine.length >= 2 ? root.lineWidth : 0
+      strokeColor: Qt.rgba(root.lineColor.r, root.lineColor.g, root.lineColor.b, 0.95)
+      fillColor: "transparent"
+      joinStyle: ShapePath.RoundJoin
+      capStyle: ShapePath.RoundCap
+      PathPolyline { path: root.primaryLine }
+    }
 
-      drawSeries(root.values, root.lineColor, root.compact ? 0.22 : 0.18, 0.95)
-      drawSeries(root.secondaryValues, root.secondaryColor, root.compact ? 0.16 : 0.14, 0.85)
+    // Secondary stroke
+    ShapePath {
+      strokeWidth: root.secondaryLine.length >= 2 ? root.lineWidth : 0
+      strokeColor: Qt.rgba(root.secondaryColor.r, root.secondaryColor.g, root.secondaryColor.b, 0.85)
+      fillColor: "transparent"
+      joinStyle: ShapePath.RoundJoin
+      capStyle: ShapePath.RoundCap
+      PathPolyline { path: root.secondaryLine }
     }
   }
 

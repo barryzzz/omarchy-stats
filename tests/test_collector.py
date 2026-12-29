@@ -88,12 +88,65 @@ class CollectorTests(unittest.TestCase):
             first = json.loads(first_line)
             self.assertIn("cpu", first)
             # Trigger immediate detail refresh via stdin control protocol
-            proc.stdin.write(json.dumps({"detail": True, "refresh": True}) + "\n")
+            proc.stdin.write(json.dumps({"detailTab": "cpu", "refresh": True}) + "\n")
             proc.stdin.flush()
             second_line = proc.stdout.readline()
             second = json.loads(second_line)
             self.assertGreater(len(second["cpu"]["perCore"]), 0)
             # Closing stdin must terminate the collector cleanly
+            proc.stdin.close()
+            rc = proc.wait(timeout=3)
+            self.assertEqual(rc, 0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            if proc.stdin and not proc.stdin.closed:
+                proc.stdin.close()
+            if proc.stdout and not proc.stdout.closed:
+                proc.stdout.close()
+            if proc.stderr and not proc.stderr.closed:
+                proc.stderr.close()
+
+    def test_native_c_collector_launcher_and_protocol(self):
+        launcher = os.path.join(ROOT, "run-collector.sh")
+        env = dict(os.environ)
+        env["XDG_CACHE_HOME"] = "/tmp/omarchy-stats-test-cache"
+        out = subprocess.check_output(
+            ["bash", launcher, "--once"],
+            text=True,
+            timeout=10,
+            env=env,
+        )
+        data = json.loads(out)
+        for key in ("ts", "cpu", "gpu", "ram", "disk", "net", "sensors"):
+            self.assertIn(key, data)
+        self.assertGreater(data["cpu"]["cores"], 0)
+        self.assertGreater(data["ram"]["totalBytes"], 0)
+
+        # Streaming test: active-tab detail routing, pause/resume, and EOF exit
+        proc = subprocess.Popen(
+            ["bash", launcher, "--interval-ms", "5000", "--modules", "cpu,ram,net"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        try:
+            s0 = json.loads(proc.stdout.readline())
+            self.assertEqual(s0["sensors"]["temps"], [])
+            # Switch detailTab to sensors -> populates full hwmon sensors
+            proc.stdin.write(json.dumps({"detailTab": "sensors", "refresh": True}) + "\n")
+            proc.stdin.flush()
+            s1 = json.loads(proc.stdout.readline())
+            self.assertGreater(len(s1["sensors"]["temps"]), 0)
+            # Pause then resume -> must resume cleanly and exit on EOF
+            proc.stdin.write(json.dumps({"paused": True}) + "\n")
+            proc.stdin.write(json.dumps({"paused": False, "detailTab": "cpu"}) + "\n")
+            proc.stdin.flush()
+            s2 = json.loads(proc.stdout.readline())
+            self.assertGreater(len(s2["cpu"]["perCore"]), 0)
             proc.stdin.close()
             rc = proc.wait(timeout=3)
             self.assertEqual(rc, 0)

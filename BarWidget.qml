@@ -7,8 +7,9 @@ import qs.Ui
 import "Model.js" as Model
 
 // Stats for Omarchy — macOS exelban/stats-inspired system monitor bar widget.
-// Renders enabled hardware modules side-by-side in the bar, each with
-// customizable mini visualizations, and opens a tabbed detail + settings panel.
+// Renders enabled hardware modules side-by-side in the bar, powered by a native
+// C telemetry collector (auto-compiled with collector.py fallback), GPU-batched
+// charts, active-tab detail filtering, and zero-CPU idle pause.
 BarWidget {
   id: root
   moduleName: "io.github.barryzzz.stats"
@@ -30,14 +31,17 @@ BarWidget {
 
   // Active panel tab ("cpu"|"gpu"|"ram"|"disk"|"net"|"sensors"|"settings")
   property string activeTab: "cpu"
-  property Item activeAnchor: null
+  // Permanent anchor for KeyboardPanel so toggling/reordering modules (which
+  // rebuilds Repeater delegates) can never destroy the popup's anchorItem and
+  // reset cardOrigin to the left edge of the screen.
+  readonly property Item panelAnchor: modulesContainer
   property bool panelRequested: false
   property bool pendingOpen: false
 
   // Alternation flag for compact network mode
   property bool showDownload: true
 
-  // Multi-monitor coordination: only the primary instance runs collector.py
+  // Multi-monitor coordination: only the primary instance runs the collector
   // and pushes snapshots to peer instances on other monitors.
   readonly property bool isPrimary: {
     if (!bar || typeof bar.moduleWidgets !== "function") return true
@@ -50,7 +54,6 @@ BarWidget {
     var out = []
     for (var i = 0; i < list.length; i++) {
       var m = list[i]
-      // Hide GPU slot automatically only if we have live samples and no GPU exists
       if (m === "gpu" && root.hasSample && root.snapshot && root.snapshot.gpu && root.snapshot.gpu.available === false) {
         continue
       }
@@ -63,6 +66,22 @@ BarWidget {
     var styles = effectiveConfig && effectiveConfig.styles ? effectiveConfig.styles : ({})
     return visibleModules.indexOf("cpu") !== -1 && styles.cpu === "cores"
   }
+
+  readonly property bool wantDiskIoInBar: {
+    var styles = effectiveConfig && effectiveConfig.styles ? effectiveConfig.styles : ({})
+    return visibleModules.indexOf("disk") !== -1 && styles.disk === "speed"
+  }
+
+  readonly property bool wantGpuTempInBar: {
+    var styles = effectiveConfig && effectiveConfig.styles ? effectiveConfig.styles : ({})
+    return visibleModules.indexOf("sensors") !== -1 && styles.sensors === "stack"
+  }
+
+  // Pause background polling whenever the bar is hidden, covered by a
+  // fullscreen app, or the session is locked (and no popup panel is open).
+  readonly property bool surfaceInactive: !opened && !!bar && (
+    bar.barHidden === true || bar.sessionLocked === true || underFullscreen === true
+  )
 
   // Panel lifecycle contract expected by Bar.qml findPanelWidget & summon/hide
   readonly property bool opened: panelLoader.item ? panelLoader.item.opened === true : false
@@ -96,13 +115,12 @@ BarWidget {
     if (panelLoader.item) panelLoader.item.closeForPopoutSwitch()
   }
 
-  function openModule(modId, anchorItem) {
+  function openModule(modId) {
     if (opened && activeTab === modId) {
       close()
       return
     }
     activeTab = modId
-    if (anchorItem) activeAnchor = anchorItem
     if (!panelLoader.item) {
       panelRequested = true
       pendingOpen = true
@@ -110,11 +128,10 @@ BarWidget {
     }
     injectPanel()
     if (!opened) panelLoader.item.open()
-    sendCollectorControl(true)
+    notifyPrimaryControl(true)
   }
 
-  function openSettings(anchorItem) {
-    if (anchorItem) activeAnchor = anchorItem
+  function openSettings() {
     if (opened && activeTab === "settings") {
       close()
       return
@@ -132,17 +149,16 @@ BarWidget {
   function injectPanel() {
     if (!panelLoader.item) return
     panelLoader.item.bar = root.bar
-    panelLoader.item.anchorItem = root.activeAnchor || modulesContainer
+    panelLoader.item.anchorItem = root.panelAnchor
     panelLoader.item.hostWidget = root
   }
 
-  // Called by Panel / SettingsView or right-click on bar slots
   function updateUserConfig(nextCfg) {
     var cleaned = Model.cloneConfig(nextCfg)
     fileConfig = cleaned
     saveConfig(cleaned)
     syncPeersConfig(cleaned)
-    sendCollectorControl(false)
+    notifyPrimaryControl(false)
   }
 
   function cycleModuleStyle(modId) {
@@ -181,13 +197,12 @@ BarWidget {
   }
 
   function requestRefresh() {
-    sendCollectorControl(true)
+    notifyPrimaryControl(true)
   }
 
   function saveConfig(cfg) {
     if (!configPath || demoMode) return
-    var serialized = JSON.stringify(cfg, null, 2) + "\n"
-    configFile.setText(serialized)
+    configFile.setText(JSON.stringify(cfg, null, 2) + "\n")
   }
 
   function syncPeersConfig(cfg) {
@@ -203,7 +218,7 @@ BarWidget {
   function applySnapshot(snap) {
     if (!snap || typeof snap !== "object") return
     snapshot = snap
-    history = Model.updateHistoryStore(history, snap, Model.HISTORY_LEN)
+    history = Model.updateHistoryStore(history, snap, Model.HISTORY_LEN, effectiveConfig.modules)
     hasSample = true
   }
 
@@ -227,43 +242,65 @@ BarWidget {
     }
   }
 
-  function anyPeerOpened() {
-    if (opened) return true
-    if (!bar || typeof bar.moduleWidgets !== "function") return false
-    var peers = bar.moduleWidgets(moduleName)
-    for (var i = 0; i < peers.length; i++) {
-      if (peers[i] && peers[i].opened) return true
+  function activeDetailTab() {
+    if (opened) return activeTab || "cpu"
+    if (bar && typeof bar.moduleWidgets === "function") {
+      var peers = bar.moduleWidgets(moduleName)
+      for (var i = 0; i < peers.length; i++) {
+        if (peers[i] && peers[i].opened) return peers[i].activeTab || "cpu"
+      }
     }
-    return false
+    return ""
+  }
+
+  function allSurfacesInactive() {
+    if (!surfaceInactive) return false
+    if (bar && typeof bar.moduleWidgets === "function") {
+      var peers = bar.moduleWidgets(moduleName)
+      for (var i = 0; i < peers.length; i++) {
+        if (peers[i] && peers[i].surfaceInactive === false) return false
+      }
+    }
+    return true
+  }
+
+  function notifyPrimaryControl(forceRefresh) {
+    if (isPrimary) {
+      sendCollectorControl(forceRefresh)
+    } else if (bar && typeof bar.moduleWidgets === "function") {
+      var peers = bar.moduleWidgets(moduleName)
+      if (peers && peers.length > 0 && peers[0] && typeof peers[0].sendCollectorControl === "function") {
+        peers[0].sendCollectorControl(forceRefresh)
+      }
+    }
   }
 
   function sendCollectorControl(forceRefresh) {
     if (!isPrimary || demoMode || !collectorProc.running) return
+    var tab = activeDetailTab()
     var payload = {
       intervalMs: effectiveConfig.intervalMs,
-      detail: anyPeerOpened(),
+      detailTab: tab,
+      modules: effectiveConfig.modules,
       networkMode: effectiveConfig.networkMode,
       wantCores: wantCoresInBar,
+      wantDiskIo: wantDiskIoInBar,
+      wantGpuTemp: wantGpuTempInBar,
+      paused: allSurfacesInactive(),
       refresh: forceRefresh === true
     }
     collectorProc.write(JSON.stringify(payload) + "\n")
   }
 
-  readonly property string collectorPath: String(Qt.resolvedUrl("collector.py")).replace("file://", "")
+  readonly property string launcherPath: String(Qt.resolvedUrl("run-collector.sh")).replace("file://", "")
 
   implicitWidth: root.vertical ? root.barSize : Math.max(Style.space(48), modulesContainer.implicitWidth)
   implicitHeight: root.vertical ? Math.max(Style.space(32), modulesContainer.implicitHeight) : root.barSize
 
   onBarChanged: injectPanel()
-  onOpenedChanged: {
-    if (isPrimary) sendCollectorControl(opened)
-    else if (bar && typeof bar.moduleWidgets === "function") {
-      var peers = bar.moduleWidgets(moduleName)
-      if (peers && peers.length > 0 && peers[0] && typeof peers[0].sendCollectorControl === "function") {
-        peers[0].sendCollectorControl(opened)
-      }
-    }
-  }
+  onOpenedChanged: notifyPrimaryControl(opened)
+  onActiveTabChanged: if (opened) notifyPrimaryControl(activeTab !== "settings")
+  onSurfaceInactiveChanged: notifyPrimaryControl(!surfaceInactive)
   onDemoModeChanged: {
     if (demoMode) {
       snapshot = Model.createDemoSample()
@@ -271,7 +308,7 @@ BarWidget {
       hasSample = true
     }
   }
-  onEffectiveConfigChanged: sendCollectorControl(false)
+  onEffectiveConfigChanged: notifyPrimaryControl(false)
 
   // Persistent config file (~/.config/omarchy/stats.json)
   FileView {
@@ -287,7 +324,6 @@ BarWidget {
       root.configLoaded = true
     }
     onSaveFailed: {
-      // Ensure ~/.config/omarchy exists and retry once
       if (root.homeDir) {
         mkdirProc.running = true
       }
@@ -304,18 +340,20 @@ BarWidget {
     }
   }
 
-  // Streaming telemetry collector (runs once on primary bar instance)
+  // Streaming telemetry collector (execs cached native C binary, fallback collector.py)
   Process {
     id: collectorProc
-    running: root.isPrimary && !root.demoMode
+    running: root.isPrimary && !root.demoMode && (root.configLoaded || !root.configPath)
     stdinEnabled: true
     command: [
-      "python3",
-      root.collectorPath,
+      "bash",
+      root.launcherPath,
       "--interval-ms",
       String(root.effectiveConfig.intervalMs),
       "--network-mode",
-      String(root.effectiveConfig.networkMode)
+      String(root.effectiveConfig.networkMode),
+      "--modules",
+      (root.effectiveConfig.modules || []).join(",")
     ]
     stdout: SplitParser {
       onRead: function(line) { root.handleCollectorLine(line) }
@@ -344,13 +382,13 @@ BarWidget {
     id: alternateTimer
     interval: 2000
     repeat: true
-    running: root.visibleModules.indexOf("net") !== -1
+    running: !root.surfaceInactive
+      && root.visibleModules.indexOf("net") !== -1
       && root.effectiveConfig.styles.net === "compact"
     onTriggered: root.showDownload = !root.showDownload
   }
 
-  // Lazy-loaded detail panel (avoids PanelWindow instantiation during headless
-  // bar preview and cuts idle memory until first opened).
+  // Lazy-loaded detail panel
   Loader {
     id: panelLoader
     active: root.panelRequested
@@ -368,7 +406,6 @@ BarWidget {
     }
   }
 
-  // Side-by-side modules on horizontal bar, stacked on vertical bar
   Item {
     id: modulesContainer
     anchors.centerIn: parent
@@ -400,9 +437,9 @@ BarWidget {
             if (buttonCode === Qt.RightButton) {
               root.cycleModuleStyle(modelData)
             } else if (buttonCode === Qt.MiddleButton) {
-              root.openSettings(hSlot)
+              root.openSettings()
             } else if (buttonCode === Qt.LeftButton) {
-              root.openModule(modelData, hSlot)
+              root.openModule(modelData)
             }
           }
         }
@@ -432,9 +469,9 @@ BarWidget {
             if (buttonCode === Qt.RightButton) {
               root.cycleModuleStyle(modelData)
             } else if (buttonCode === Qt.MiddleButton) {
-              root.openSettings(vSlot)
+              root.openSettings()
             } else if (buttonCode === Qt.LeftButton) {
-              root.openModule(modelData, vSlot)
+              root.openModule(modelData)
             }
           }
         }

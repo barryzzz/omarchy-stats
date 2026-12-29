@@ -215,9 +215,16 @@ function pushHistory(arr, value, maxLen) {
   return next
 }
 
-function updateHistoryStore(store, snap, maxLen) {
+function updateHistoryStore(store, snap, maxLen, enabledModules) {
   var h = store || createHistoryStore()
   var s = snap || {}
+  var all = !Array.isArray(enabledModules) || enabledModules.length === 0
+  var hasCpu = all || enabledModules.indexOf("cpu") !== -1
+  var hasGpu = all || enabledModules.indexOf("gpu") !== -1
+  var hasRam = all || enabledModules.indexOf("ram") !== -1
+  var hasDisk = all || enabledModules.indexOf("disk") !== -1
+  var hasNet = all || enabledModules.indexOf("net") !== -1
+  var hasSens = all || enabledModules.indexOf("sensors") !== -1
   var cpu = s.cpu || {}
   var gpu = s.gpu || {}
   var ram = s.ram || {}
@@ -225,16 +232,16 @@ function updateHistoryStore(store, snap, maxLen) {
   var net = s.net || {}
   var sensors = s.sensors || {}
   return {
-    cpu: pushHistory(h.cpu, cpu.usagePct || 0, maxLen),
-    cpuSystem: pushHistory(h.cpuSystem, cpu.systemPct || 0, maxLen),
-    gpu: pushHistory(h.gpu, gpu.usagePct || 0, maxLen),
-    gpuVram: pushHistory(h.gpuVram, gpu.vramPct || 0, maxLen),
-    ram: pushHistory(h.ram, ram.usedPct || 0, maxLen),
-    diskRead: pushHistory(h.diskRead, disk.readRate || 0, maxLen),
-    diskWrite: pushHistory(h.diskWrite, disk.writeRate || 0, maxLen),
-    netDown: pushHistory(h.netDown, net.downloadRate || 0, maxLen),
-    netUp: pushHistory(h.netUp, net.uploadRate || 0, maxLen),
-    temp: pushHistory(h.temp, sensors.primaryTempC || 0, maxLen)
+    cpu: hasCpu ? pushHistory(h.cpu, cpu.usagePct || 0, maxLen) : h.cpu,
+    cpuSystem: hasCpu ? pushHistory(h.cpuSystem, cpu.systemPct || 0, maxLen) : h.cpuSystem,
+    gpu: hasGpu ? pushHistory(h.gpu, gpu.usagePct || 0, maxLen) : h.gpu,
+    gpuVram: hasGpu ? pushHistory(h.gpuVram, gpu.vramPct || 0, maxLen) : h.gpuVram,
+    ram: hasRam ? pushHistory(h.ram, ram.usedPct || 0, maxLen) : h.ram,
+    diskRead: hasDisk ? pushHistory(h.diskRead, disk.readRate || 0, maxLen) : h.diskRead,
+    diskWrite: hasDisk ? pushHistory(h.diskWrite, disk.writeRate || 0, maxLen) : h.diskWrite,
+    netDown: hasNet ? pushHistory(h.netDown, net.downloadRate || 0, maxLen) : h.netDown,
+    netUp: hasNet ? pushHistory(h.netUp, net.uploadRate || 0, maxLen) : h.netUp,
+    temp: hasSens ? pushHistory(h.temp, sensors.primaryTempC || 0, maxLen) : h.temp
   }
 }
 
