@@ -114,84 +114,124 @@ class CollectorTests(unittest.TestCase):
 
     def test_native_c_collector_launcher_and_protocol(self):
         launcher = os.path.join(ROOT, "run-collector.sh")
-        env = dict(os.environ)
-        env["XDG_CACHE_HOME"] = "/tmp/omarchy-stats-test-cache"
-        out = subprocess.check_output(
-            ["bash", launcher, "--once"],
-            text=True,
-            timeout=10,
-            env=env,
-        )
-        data = json.loads(out)
-        for key in ("ts", "cpu", "gpu", "ram", "disk", "net", "sensors"):
-            self.assertIn(key, data)
-        self.assertGreater(data["cpu"]["cores"], 0)
-        self.assertGreater(data["ram"]["totalBytes"], 0)
-
-        # Streaming test: active-tab detail routing, pause/resume, and EOF exit
-        proc = subprocess.Popen(
-            ["bash", launcher, "--interval-ms", "5000", "--modules", "cpu,ram,net"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env=env,
-        )
+        # Use a private 0700 test cache inside ROOT (non-writable ancestors)
+        # so the native C build + pinned /proc/self/fd exec path is exercised.
+        priv_cache = tempfile.mkdtemp(prefix=".test-cache-", dir=ROOT)
+        os.chmod(priv_cache, 0o700)
         try:
-            s0 = json.loads(proc.stdout.readline())
-            self.assertEqual(s0["sensors"]["temps"], [])
-            # Switch detailTab to sensors -> populates full hwmon sensors
-            proc.stdin.write(json.dumps({"detailTab": "sensors", "refresh": True}) + "\n")
-            proc.stdin.flush()
-            s1 = json.loads(proc.stdout.readline())
-            self.assertGreater(len(s1["sensors"]["temps"]), 0)
-            # Pause then resume -> must resume cleanly and exit on EOF
-            proc.stdin.write(json.dumps({"paused": True}) + "\n")
-            proc.stdin.write(json.dumps({"paused": False, "detailTab": "cpu"}) + "\n")
-            proc.stdin.flush()
-            s2 = json.loads(proc.stdout.readline())
-            self.assertGreater(len(s2["cpu"]["perCore"]), 0)
-            proc.stdin.close()
-            rc = proc.wait(timeout=3)
-            self.assertEqual(rc, 0)
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait()
-            if proc.stdin and not proc.stdin.closed:
-                proc.stdin.close()
-            if proc.stdout and not proc.stdout.closed:
-                proc.stdout.close()
-            if proc.stderr and not proc.stderr.closed:
-                proc.stderr.close()
+            env = dict(os.environ)
+            env["XDG_CACHE_HOME"] = priv_cache
+            out = subprocess.check_output(
+                ["bash", launcher, "--once"],
+                text=True,
+                timeout=10,
+                env=env,
+            )
+            data = json.loads(out)
+            for key in ("ts", "cpu", "gpu", "ram", "disk", "net", "sensors"):
+                self.assertIn(key, data)
+            self.assertGreater(data["cpu"]["cores"], 0)
+            self.assertGreater(data["ram"]["totalBytes"], 0)
 
-    def test_launcher_rejects_tampered_cache_and_symlinks(self):
+            # Confirm the native C binary + sha256 stamp were actually created
+            cache_dir = os.path.join(priv_cache, "omarchy", "io.github.barryzzz.stats")
+            self.assertTrue(os.path.isdir(cache_dir))
+            cached_files = os.listdir(cache_dir)
+            self.assertTrue(any(f.startswith("stats-collector-") and not f.endswith(".sha256") for f in cached_files))
+            self.assertTrue(any(f.endswith(".sha256") for f in cached_files))
+
+            # Streaming test: active-tab detail routing, pause/resume, and EOF exit
+            proc = subprocess.Popen(
+                ["bash", launcher, "--interval-ms", "5000", "--modules", "cpu,ram,net"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+            )
+            try:
+                s0 = json.loads(proc.stdout.readline())
+                self.assertEqual(s0["sensors"]["temps"], [])
+                proc.stdin.write(json.dumps({"detailTab": "sensors", "refresh": True}) + "\n")
+                proc.stdin.flush()
+                s1 = json.loads(proc.stdout.readline())
+                self.assertGreater(len(s1["sensors"]["temps"]), 0)
+                proc.stdin.write(json.dumps({"paused": True}) + "\n")
+                proc.stdin.write(json.dumps({"paused": False, "detailTab": "cpu"}) + "\n")
+                proc.stdin.flush()
+                s2 = json.loads(proc.stdout.readline())
+                self.assertGreater(len(s2["cpu"]["perCore"]), 0)
+                proc.stdin.close()
+                rc = proc.wait(timeout=3)
+                self.assertEqual(rc, 0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+                if proc.stdin and not proc.stdin.closed:
+                    proc.stdin.close()
+                if proc.stdout and not proc.stdout.closed:
+                    proc.stdout.close()
+                if proc.stderr and not proc.stderr.closed:
+                    proc.stderr.close()
+        finally:
+            shutil.rmtree(priv_cache, ignore_errors=True)
+
+    def test_launcher_rejects_tampered_cache_symlinks_and_writable_ancestors(self):
         launcher = os.path.join(ROOT, "run-collector.sh")
         src_path = os.path.join(ROOT, "collector.c")
         with open(src_path, "rb") as sf:
             src_hash = hashlib.sha256(sf.read()).hexdigest()
 
-        # Case 1: Tampered binary + symlinked cache binary must never execute
-        tmp_cache = tempfile.mkdtemp(prefix="omarchy-stats-sec-")
+        # Case 1: World-writable ancestor (/tmp) -> must refuse cache & fall back to collector.py
+        shared_tmp = tempfile.mkdtemp(prefix="omarchy-stats-shared-")
         try:
-            cache_dir = os.path.join(tmp_cache, "omarchy", "io.github.barryzzz.stats")
+            env = dict(os.environ)
+            env["XDG_CACHE_HOME"] = shared_tmp
+            out = subprocess.check_output(["bash", launcher, "--once"], text=True, timeout=10, env=env)
+            self.assertIn("cpu", json.loads(out))
+            self.assertEqual(os.listdir(shared_tmp), [], "must not write cache under writable /tmp ancestor")
+        finally:
+            shutil.rmtree(shared_tmp, ignore_errors=True)
+
+        # Case 2: Group-writable ancestor (0770) -> must refuse cache & fall back
+        grp_dir = tempfile.mkdtemp(prefix=".test-grp-", dir=ROOT)
+        os.chmod(grp_dir, 0o770)
+        try:
+            sub_cache = os.path.join(grp_dir, "cache")
+            os.makedirs(sub_cache, mode=0o700)
+            env = dict(os.environ)
+            env["XDG_CACHE_HOME"] = sub_cache
+            out = subprocess.check_output(["bash", launcher, "--once"], text=True, timeout=10, env=env)
+            self.assertIn("cpu", json.loads(out))
+            self.assertEqual(os.listdir(sub_cache), [], "must not write cache under group-writable ancestor")
+        finally:
+            shutil.rmtree(grp_dir, ignore_errors=True)
+
+        # Case 3: Inside a trusted private dir, reject symlinked binary, tampered binary, and symlinked subdir
+        priv_cache = tempfile.mkdtemp(prefix=".test-sec-", dir=ROOT)
+        os.chmod(priv_cache, 0o700)
+        try:
+            omarchy_dir = os.path.join(priv_cache, "omarchy")
+            cache_dir = os.path.join(omarchy_dir, "io.github.barryzzz.stats")
             os.makedirs(cache_dir, mode=0o700)
+            os.chmod(omarchy_dir, 0o700)
+            os.chmod(cache_dir, 0o700)
             bin_path = os.path.join(cache_dir, f"stats-collector-{src_hash[:12]}")
-            poison_target = os.path.join(tmp_cache, "poison.sh")
+            poison_target = os.path.join(priv_cache, "poison.sh")
             with open(poison_target, "w", encoding="utf-8") as f:
                 f.write("#!/bin/sh\necho POISONED_EXECUTION\n")
             os.chmod(poison_target, 0o700)
             os.symlink(poison_target, bin_path)
 
             env = dict(os.environ)
-            env["XDG_CACHE_HOME"] = tmp_cache
+            env["XDG_CACHE_HOME"] = priv_cache
             out = subprocess.check_output(["bash", launcher, "--once"], text=True, timeout=10, env=env)
             self.assertNotIn("POISONED_EXECUTION", out)
-            data = json.loads(out)
-            self.assertIn("cpu", data)
+            self.assertIn("cpu", json.loads(out))
             self.assertFalse(os.path.islink(bin_path))
 
-            # Case 2: Replace compiled binary with tampered executable -> must reject & rebuild
+            # Replace compiled binary with tampered executable -> must reject & rebuild
             with open(bin_path, "w", encoding="utf-8") as f:
                 f.write("#!/bin/sh\necho TAMPERED_BINARY\n")
             os.chmod(bin_path, 0o700)
@@ -199,16 +239,16 @@ class CollectorTests(unittest.TestCase):
             self.assertNotIn("TAMPERED_BINARY", out2)
             self.assertIn("cpu", json.loads(out2))
 
-            # Case 3: Symlinked parent cache dir -> must refuse cache and fall back to collector.py
-            shutil.rmtree(os.path.join(tmp_cache, "omarchy"))
-            real_dir = os.path.join(tmp_cache, "real_target")
+            # Symlinked omarchy subdir -> must refuse cache and fall back to collector.py
+            shutil.rmtree(os.path.join(priv_cache, "omarchy"))
+            real_dir = os.path.join(priv_cache, "real_target")
             os.makedirs(real_dir, mode=0o700)
-            os.symlink(real_dir, os.path.join(tmp_cache, "omarchy"))
+            os.symlink(real_dir, os.path.join(priv_cache, "omarchy"))
             out3 = subprocess.check_output(["bash", launcher, "--once"], text=True, timeout=10, env=env)
             self.assertIn("cpu", json.loads(out3))
             self.assertEqual(os.listdir(real_dir), [])
         finally:
-            shutil.rmtree(tmp_cache, ignore_errors=True)
+            shutil.rmtree(priv_cache, ignore_errors=True)
 
     def test_stalled_mount_probe_does_not_block_telemetry(self):
         orig_read = collector.read_disk_mounts

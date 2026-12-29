@@ -1006,10 +1006,13 @@ typedef struct {
     double last_mount_time;
     bool mount_ever_probed;
 
-    /* Non-blocking forked mount probe so stalled mounts never block telemetry */
+    /* Non-blocking forked mount probe so stalled mounts never block telemetry.
+     * probe_pid stays > 0 until waitpid(..., WNOHANG) confirms the child exited
+     * so an uninterruptible-I/O mount can never accumulate multiple children. */
     pid_t probe_pid;
     int probe_fd;
     double probe_start;
+    bool probe_timed_out;
     MountPayload probe_buf;
     size_t probe_bytes;
 } DiskState;
@@ -1144,25 +1147,44 @@ static void disk_init(DiskState *ds) {
     ds->probe_fd = -1;
 }
 
+static void disk_probe_try_reap(DiskState *ds, double now) {
+    if (ds->probe_pid <= 0) return;
+    int status = 0;
+    pid_t r = waitpid(ds->probe_pid, &status, WNOHANG);
+    if (r == ds->probe_pid || (r < 0 && errno == ECHILD)) {
+        ds->probe_pid = -1;
+        ds->probe_timed_out = false;
+        ds->probe_bytes = 0;
+        ds->last_mount_time = now;
+    }
+}
+
 static void disk_probe_finish(DiskState *ds, bool timed_out, double now) {
     if (ds->probe_fd >= 0) {
         close(ds->probe_fd);
         ds->probe_fd = -1;
     }
-    if (ds->probe_pid > 0) {
-        if (timed_out) kill(ds->probe_pid, SIGKILL);
-        waitpid(ds->probe_pid, NULL, WNOHANG);
-        ds->probe_pid = -1;
-    }
     ds->probe_bytes = 0;
     ds->last_mount_time = now;
+    if (ds->probe_pid > 0) {
+        if (timed_out) {
+            kill(ds->probe_pid, SIGKILL);
+            ds->probe_timed_out = true;
+        }
+        /* Keep probe_pid > 0 until waitpid confirms the child actually exited */
+        disk_probe_try_reap(ds, now);
+    }
 }
 
 static void disk_probe_poll(DiskState *ds, double now, int wait_ms) {
-    /* Reap any previously abandoned mount-probe child once it exits D-state */
-    while (waitpid(-1, NULL, WNOHANG) > 0) {}
+    if (ds->probe_pid <= 0) return;
 
-    if (ds->probe_pid <= 0 || ds->probe_fd < 0) return;
+    /* If a prior probe timed out or completed its read, wait until confirmed dead
+     * before allowing any new probe to fork. */
+    if (ds->probe_fd < 0 || ds->probe_timed_out) {
+        disk_probe_try_reap(ds, now);
+        return;
+    }
 
     if (wait_ms > 0) {
         struct pollfd pfd = { .fd = ds->probe_fd, .events = POLLIN };
@@ -1170,6 +1192,7 @@ static void disk_probe_poll(DiskState *ds, double now, int wait_ms) {
     }
 
     char *dst = (char *)&ds->probe_buf;
+    bool got_eof = false;
     for (;;) {
         size_t rem = sizeof(MountPayload) - ds->probe_bytes;
         if (rem == 0) break;
@@ -1178,6 +1201,7 @@ static void disk_probe_poll(DiskState *ds, double now, int wait_ms) {
             ds->probe_bytes += (size_t)r;
             if (ds->probe_bytes == sizeof(MountPayload)) break;
         } else if (r == 0) {
+            got_eof = true;
             break;
         } else {
             if (errno == EAGAIN || errno == EWOULDBLOCK) break;
@@ -1196,12 +1220,18 @@ static void disk_probe_poll(DiskState *ds, double now, int wait_ms) {
         return;
     }
 
+    if (got_eof) {
+        disk_probe_finish(ds, false, now);
+        return;
+    }
+
     if ((now - ds->probe_start) > 2.0) {
         disk_probe_finish(ds, true, now);
     }
 }
 
 static void disk_probe_start(DiskState *ds, double now) {
+    /* Never start a new probe while an existing child has not yet exited */
     if (ds->probe_pid > 0) return;
     int fds[2];
     if (pipe2(fds, O_CLOEXEC | O_NONBLOCK) != 0) return;
@@ -1217,7 +1247,7 @@ static void disk_probe_start(DiskState *ds, double now) {
         close(fds[0]);
         MountPayload payload;
         disk_scan_mounts_into(&payload);
-        /* Set blocking for single atomic write of MountPayload (~3 KB < PIPE_BUF) */
+        /* Set blocking for single atomic write of MountPayload */
         int fl = fcntl(fds[1], F_GETFL, 0);
         if (fl >= 0) fcntl(fds[1], F_SETFL, fl & ~O_NONBLOCK);
         const char *src = (const char *)&payload;
@@ -1234,6 +1264,7 @@ static void disk_probe_start(DiskState *ds, double now) {
     ds->probe_pid = pid;
     ds->probe_fd = fds[0];
     ds->probe_start = now;
+    ds->probe_timed_out = false;
     ds->probe_bytes = 0;
     ds->mount_ever_probed = true;
 }
