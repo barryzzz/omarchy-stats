@@ -2036,6 +2036,7 @@ static void emit_snapshot(JsonBuf *jb, CpuState *cs, RamState *rs, GpuState *gs,
     if (do_gpu) gpu_sample(gs, det_gpu || det_sens, cfg->want_gpu_temp || det_sens, now);
     else if (gs->nvml_ok) gpu_release_nvml(gs);
     if (do_disk) disk_sample(ds, cfg->want_disk_io, det_disk, now);
+    else if (ds->probe_pid > 0) disk_probe_poll(ds, now, 0);
     if (do_net) net_sample(ns, cfg->network_all, det_net, now);
 
     if (det_sens) {

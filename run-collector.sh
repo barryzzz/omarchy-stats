@@ -4,6 +4,7 @@
 # TOCTOU-free /proc/self/fd execution), falling back cleanly to collector.py
 # on any compiler, path-safety, or integrity verification failure.
 set -uo pipefail
+shopt -s execfail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC="$DIR/collector.c"
